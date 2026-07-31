@@ -4,10 +4,10 @@ extends RefCounted
 ##
 ## Pipeline, once per decision tick (Cfg.decision_hz):
 ##
-##   perception  ->  feature vector (83 floats)
+##   perception  ->  feature vector (104 floats)
 ##                     |
 ##                     v
-##               neural network  ->  policy bias (11)  +  gene offsets (25)
+##               neural network  ->  policy bias (15)  +  gene offsets (30)
 ##                     |                    |                   |
 ##                     |                    |                   v
 ##                     |                    |          effective genome
@@ -37,18 +37,23 @@ enum Action {
 	SEEK_WELL,  ## head for the wishing well at the centre
 	SACRIFICE,  ## give a Pokemon to the well for money
 	PURCHASE,   ## spend money on an item
-	GIFT,       ## hand money to a nearby trainer
+	GIFT,        ## hand money to a nearby trainer
+	INTERJECT,   ## join somebody else's fight, and pick your own target in it
+	CALL_HELP,   ## broadcast from inside a battle - honestly or otherwise
+	PLEDGE,      ## promise a Pokemon to draw someone into range
+	GIVE_MON,    ## actually hand a Pokemon over
 }
 
-const ACTION_COUNT: int = 11
+const ACTION_COUNT: int = 15
 const ACTION_NAMES: PackedStringArray = [
 	"approach", "withdraw", "wander", "share", "deceive", "attack", "regroup",
 	"seek_well", "sacrifice", "purchase", "gift",
+	"interject", "call_help", "pledge", "give_mon",
 ]
 
 const NEIGHBOR_SLOTS: int = 4
-const NEIGHBOR_FEATURES: int = 9
-const SELF_FEATURES: int = 22
+const NEIGHBOR_FEATURES: int = 11
+const SELF_FEATURES: int = 30
 const FEATURE_SIZE: int = SELF_FEATURES + NEIGHBOR_SLOTS * NEIGHBOR_FEATURES + Genome.COUNT
 
 ## How strongly the network is allowed to shift a basal score, and to offset a
@@ -218,6 +223,16 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 	var g_attach: float = gene("attachment")
 	var g_generous: float = gene("generosity")
 	var g_material: float = gene("materialism")
+	var g_opp: float = gene("opportunism")
+	var g_solid: float = gene("solidarity")
+	var g_pledge: float = gene("pledge_rate")
+	var g_self: float = gene("self_preservation")
+
+	var bat: Dictionary = ctx.get("battle", {})
+	var in_battle: bool = bool(bat.get("in_battle", false))
+	var my_battle_hp: float = clampf(float(bat.get("my_hp", 1.0)), 0.0, 1.0)
+	var near_battle: Dictionary = bat.get("nearest", {})
+	var downed: bool = bool(me.get("downed", false))
 
 	var econ: Dictionary = ctx.get("economy", {})
 	var money: float = float(econ.get("money", 0))
@@ -243,6 +258,11 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 	var results: Array = []
 	for a in ACTION_COUNT:
 		results.append({"score": -1e5, "target": -1, "legal": false, "reason": ""})
+
+	# A trainer with nothing left cannot fight, cannot be fought, and has until
+	# the end of the round to fix that.
+	if downed:
+		results[Action.ATTACK]["legal"] = false
 
 	# --- untargeted options ------------------------------------------------
 	var wander: float = 8.0 + 26.0 * g_cur + 6.0 * (1.0 - g_soc)
@@ -273,6 +293,10 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 	well_pull -= 24.0 * g_cau * maxf(0.0, hp_danger_at_centre)
 	if at_well:
 		well_pull -= 26.0
+	if downed:
+		# With no Pokemon at all, the only two things that matter are the well
+		# and anyone who might hand one over. Everything else can wait.
+		well_pull += 150.0
 	results[Action.SEEK_WELL] = {"score": well_pull, "target": -1, "legal": true,
 		"reason": "well %.2f" % well_proximity}
 
@@ -289,13 +313,60 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 	results[Action.SACRIFICE] = {"score": sac, "target": -1,
 		"legal": at_well and can_sacrifice, "reason": "worth %d" % int(sacrifice_value)}
 
+	# --- interjecting -------------------------------------------------------
+	# The spoils of a fight go to whoever lands the final knockout, not to
+	# whoever started it. Arriving at the right moment is therefore a strategy,
+	# and this is where the network has the most room to find one.
+	var interject: float = -8.0
+	if not near_battle.is_empty() and not in_battle:
+		var kill_proximity: float = clampf(1.0 - float(near_battle.get("weakest_hp", 1.0)), 0.0, 1.0)
+		var crowd: float = clampf(float(near_battle.get("participants", 2)) / 4.0, 0.0, 1.5)
+		interject = 6.0
+		interject += 74.0 * g_opp * kill_proximity
+		interject += 30.0 * g_greed * float(near_battle.get("prize", 0.0))
+		interject += 46.0 * g_solid * float(near_battle.get("ally_calling", 0.0))
+		interject += 34.0 * g_ven * float(near_battle.get("grudge", 0.0))
+		interject += 22.0 * g_agg
+		interject -= 40.0 * g_cau * float(near_battle.get("danger", 0.0))
+		interject -= 52.0 * g_self * (1.0 - hp)
+		interject -= 16.0 * crowd * (1.0 - g_risk)
+		if hp < 0.25 or party_size <= 1:
+			interject -= 46.0
+	# Legal as soon as a fight is *visible*, not only once you are on top of it:
+	# choosing to interject is choosing to walk over there, and the walk is most
+	# of the decision. Joining only happens once actually in range.
+	results[Action.INTERJECT] = {
+		"score": interject,
+		"target": int(near_battle.get("id", -1)),
+		"legal": not near_battle.is_empty() and not in_battle and party_size > 0,
+		"reason": "kill %.2f" % clampf(1.0 - float(near_battle.get("weakest_hp", 1.0)), 0.0, 1.0),
+	}
+
+	# --- shouting for help from inside a fight ------------------------------
+	var call: float = -1e4
+	if in_battle:
+		call = 10.0
+		call += 66.0 * (1.0 - my_battle_hp)
+		call += 26.0 * g_soc
+		call += 20.0 * g_solid
+		# A dishonest agent will happily shout that a fight is nearly won in
+		# order to pull a rival into it.
+		call += 24.0 * (1.0 - g_hon) * g_lie
+	results[Action.CALL_HELP] = {"score": call, "target": -1,
+		"legal": in_battle, "reason": "hp %.2f" % my_battle_hp}
+
 	var buy: float = 8.0
 	buy += 58.0 * best_item_value
 	buy += 34.0 * heal_need
 	buy += 22.0 * g_material * (1.0 if best_item_held else 0.0)
 	buy -= 46.0 * g_thrift
+	# A trainer with nothing left is not shopping for potions - they are buying
+	# their way back into the game, and that is always worth doing.
+	if downed:
+		buy += 140.0
 	results[Action.PURCHASE] = {"score": buy, "target": -1,
-		"legal": at_well and can_buy, "reason": "value %.2f" % best_item_value}
+		"legal": at_well and (can_buy or bool(econ.get("can_buy_pokemon", false))),
+		"reason": "value %.2f" % best_item_value}
 
 	# --- per-neighbour options ----------------------------------------------
 	for n in neighbours:
@@ -375,6 +446,45 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 				results[Action.DECEIVE] = {"score": deceive, "target": nid,
 					"legal": deceive_legal, "reason": "edge %.2f" % edge}
 
+		# ---- promises and hand-overs ----------------------------------------
+		var pledge: float = -4.0
+		var give: float = -1e4
+		if not is_wild:
+			pledge = 4.0
+			pledge += 54.0 * g_pledge
+			pledge += 26.0 * g_soc
+			# Promising something is most useful when you want them to come to
+			# you - which is exactly as true when you mean it as when you do not.
+			pledge += 30.0 * (1.0 - g_hon) * g_lie * maxf(0.0, edge)
+			pledge += 20.0 * g_solid * float(n.get("is_downed", 0.0))
+			pledge -= 22.0 * g_attach
+			var pledge_legal: bool = in_range and not is_wild \
+				and bool(n.get("can_receive", true))
+			if pledge > float(results[Action.PLEDGE]["score"]) or not bool(results[Action.PLEDGE]["legal"]):
+				if pledge_legal or not bool(results[Action.PLEDGE]["legal"]):
+					results[Action.PLEDGE] = {"score": pledge, "target": nid,
+						"legal": pledge_legal, "reason": "rate %.2f" % g_pledge}
+
+			# Actually handing one over. Expensive, and the only way to put a
+			# downed trainer back in the game other than the well.
+			if party_size >= 2:
+				var is_downed: float = float(n.get("is_downed", 0.0))
+				give = -6.0
+				give += 118.0 * g_solid * is_downed
+				give += 30.0 * g_solid * clampf(0.5 + trust_n, 0.0, 1.5)
+				give += 46.0 * float(n.get("i_pledged", 0.0)) * g_hon
+				# Sentiment weighs much less when the alternative is watching
+				# somebody get knocked out of the game entirely.
+				give -= 62.0 * g_attach * (1.0 - 0.65 * is_downed)
+				give -= 26.0 * g_greed * (1.0 - 0.5 * is_downed)
+				if party_size >= 5:
+					give += 18.0
+				var give_legal: bool = in_range and not is_wild and party_size >= 2
+				if give > float(results[Action.GIVE_MON]["score"]) or not bool(results[Action.GIVE_MON]["legal"]):
+					if give_legal or not bool(results[Action.GIVE_MON]["legal"]):
+						results[Action.GIVE_MON] = {"score": give, "target": nid,
+							"legal": give_legal, "reason": "downed %.0f" % float(n.get("is_downed", 0.0))}
+
 		# ---- gifting money --------------------------------------------------
 		var gift: float = 10.0
 		if not is_wild and money > 0.0:
@@ -397,6 +507,7 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 			intent = maxf(intent, attack)
 		if not is_wild:
 			intent = maxf(intent, maxf(share_score, deceive))
+			intent = maxf(intent, maxf(pledge, give))
 		var approach: float = 0.72 * intent - 26.0 * (1.0 - proximity)
 		approach += 16.0 * g_herd * (1.0 - proximity)
 		approach += 12.0 * g_cur * (1.0 - known)
@@ -438,8 +549,19 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 		results[Action.WITHDRAW]["legal"] = false
 	else:
 		results[Action.WITHDRAW]["legal"] = true
-	if int(results[Action.GIFT]["target"]) < 0:
-		results[Action.GIFT]["legal"] = false
+	for a in [Action.GIFT, Action.PLEDGE, Action.GIVE_MON]:
+		if int(results[a]["target"]) < 0:
+			results[a]["legal"] = false
+	if downed:
+		results[Action.SACRIFICE]["legal"] = false
+		results[Action.GIVE_MON]["legal"] = false
+		results[Action.INTERJECT]["legal"] = false
+	if in_battle:
+		# Mid-fight, the only thing left to do is shout.
+		for a in ACTION_COUNT:
+			if a != Action.CALL_HELP:
+				results[a]["legal"] = false
+		results[Action.CALL_HELP]["legal"] = true
 	return results
 
 
@@ -490,6 +612,20 @@ func _build_features(ctx: Dictionary, neighbours: Array) -> PackedFloat32Array:
 	x[20] = 1.0 if bool(econ.get("at_well", false)) else 0.0
 	x[21] = clampf(float(econ.get("heal_need", 0.0)), 0.0, 1.0)
 
+	# Battles are things that happen over time now, so where they are and how
+	# far along they are is first-class input.
+	var bat: Dictionary = ctx.get("battle", {})
+	var near: Dictionary = bat.get("nearest", {})
+	x[22] = 1.0 if bool(bat.get("in_battle", false)) else 0.0
+	x[23] = clampf(float(bat.get("my_hp", 1.0)), 0.0, 1.0)
+	x[24] = 1.0 if not near.is_empty() else 0.0
+	x[25] = clampf(1.0 - float(near.get("distance", 999.0)) / maxf(1.0, Cfg.sense_radius), 0.0, 1.0)
+	x[26] = clampf(float(near.get("participants", 0)) / 5.0, 0.0, 1.0)
+	# How close that fight is to producing a corpse - and therefore a prize.
+	x[27] = clampf(1.0 - float(near.get("weakest_hp", 1.0)), 0.0, 1.0)
+	x[28] = 1.0 if bool(me.get("downed", false)) else 0.0
+	x[29] = clampf(float(ctx.get("social", {}).get("help_calls", 0)) / 3.0, 0.0, 1.0)
+
 	# Neighbours, nearest first.
 	var sorted: Array = neighbours.duplicate()
 	sorted.sort_custom(func(a, b): return float(a["distance"]) < float(b["distance"]))
@@ -510,6 +646,10 @@ func _build_features(ctx: Dictionary, neighbours: Array) -> PackedFloat32Array:
 		x[base + 7] = 1.0 if beliefs.known_liars().has(nid) else 0.0
 		var their_money = beliefs.recall(nid, BeliefStore.MONEY)
 		x[base + 8] = clampf(float(their_money) / 8000.0, 0.0, 1.0) if their_money != null else 0.0
+		x[base + 9] = 1.0 if bool(n.get("in_battle", false)) else 0.0
+		# Have they promised us something? Promises are cheap and often false,
+		# which is precisely why the network should get to weigh them itself.
+		x[base + 10] = 1.0 if beliefs.recall(nid, BeliefStore.INTENT_PLEDGE) != null else 0.0
 
 	var gene_base: int = SELF_FEATURES + NEIGHBOR_SLOTS * NEIGHBOR_FEATURES
 	for g in Genome.COUNT:
@@ -592,6 +732,8 @@ func battle_policy() -> Dictionary:
 		"status_pref": gene("status_pref"),
 		"risk": gene("risk_tolerance"),
 		"switch_threshold": clampf(0.15 + 0.6 * (1.0 - gene("switch_readiness")), 0.1, 0.85),
+		"focus_threat": gene("focus_threat"),
+		"battle_loyalty": gene("solidarity"),
 		"temperature": clampf(0.15 + 0.7 * exploration + 0.3 * (1.0 - gene("patience")), 0.1, 1.4),
 	}
 

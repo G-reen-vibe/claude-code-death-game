@@ -29,6 +29,15 @@ const MONEY := "money"
 ## Facts about the arena itself rather than about an entity. These use the
 ## reserved subject id -1, so agents can trade directions to physical features
 ## the same way they trade rumours about each other - and lie about them.
+## Declared intent, as opposed to observed fact. An agent can announce that it
+## is winning a fight, that it will hand over a Pokemon, or that it needs help -
+## and every one of those can be false. They are stored like any other belief,
+## with provenance, so a broken promise is a catchable lie.
+const INTENT_HELP := "intent_help"          ## "I am in a fight and losing"
+const INTENT_PLEDGE := "intent_pledge"      ## "come to me and I will give you one"
+const INTENT_REQUEST := "intent_request"    ## "I have nothing; give me one"
+const BATTLE_CLAIM := "battle_claim"        ## "the fight over there looks like X"
+
 const LANDMARK_WELL := "landmark_well"
 const LANDMARK_SPIRE := "landmark_spire"
 const LANDMARK_WATER := "landmark_water"
@@ -36,13 +45,15 @@ const LANDMARK_WATER := "landmark_water"
 const ALL_PREDICATES: PackedStringArray = [
 	PARTY_SIZE, PARTY_POWER, TOP_SPECIES, TOP_LEVEL, LAST_POSITION,
 	KIND, THREAT, DEFEATED_BY, IS_LIAR, ELIMINATED, MONEY,
+	INTENT_HELP, INTENT_PLEDGE, INTENT_REQUEST, BATTLE_CLAIM,
 	LANDMARK_SPIRE, LANDMARK_WATER,
 ]
 
 ## Predicates an agent is willing to volunteer in conversation.
 const SHAREABLE: PackedStringArray = [
 	PARTY_SIZE, PARTY_POWER, TOP_SPECIES, TOP_LEVEL, LAST_POSITION, THREAT, IS_LIAR,
-	MONEY, LANDMARK_SPIRE, LANDMARK_WATER,
+	MONEY, INTENT_HELP, INTENT_PLEDGE, INTENT_REQUEST, BATTLE_CLAIM,
+	LANDMARK_SPIRE, LANDMARK_WATER,
 ]
 
 var owner_id: int = -1

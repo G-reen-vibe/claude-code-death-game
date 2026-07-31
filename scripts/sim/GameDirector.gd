@@ -48,6 +48,13 @@ var _report: Dictionary = {}
 
 ## Battles this frame, so one agent cannot be dragged into several at once.
 var _busy: Dictionary = {}
+## Every fight currently happening in the world.
+var active_battles: Array = []
+var interjections_total: int = 0
+var kills_stolen_total: int = 0
+var help_calls_total: int = 0
+var pledges_total: int = 0
+var pledges_broken_total: int = 0
 
 
 func _ready() -> void:
@@ -176,6 +183,8 @@ func _advance(delta: float) -> void:
 	elapsed += delta
 	_busy.clear()
 
+	_advance_battles(delta)
+
 	for t in trainers:
 		if t.alive:
 			t.advance(delta)
@@ -217,6 +226,193 @@ func round_info() -> Dictionary:
 	}
 
 
+# ------------------------------------------------------------------ battles
+## Battles are live: each one takes a turn every Cfg.battle_turn_seconds, and
+## anyone nearby can walk over and join while it is still running.
+func _advance_battles(delta: float) -> void:
+	if active_battles.is_empty():
+		return
+	var finished_now: Array = []
+	for battle in active_battles:
+		if battle.advance(delta):
+			finished_now.append(battle)
+	for battle in finished_now:
+		active_battles.erase(battle)
+		_settle_battle(battle)
+
+
+## Close out every running fight - used when a round ends.
+func _force_resolve_battles(reason: String) -> void:
+	var running: Array = active_battles.duplicate()
+	active_battles.clear()
+	for battle in running:
+		battle.force_resolve(reason)
+		_settle_battle(battle)
+
+
+func battle_position(battle_id: int) -> Vector3:
+	for battle in active_battles:
+		if battle.battle_id == battle_id:
+			return battle.position
+	return world.well_position() if world != null else Vector3.ZERO
+
+
+## What `who` can make out of the nearest fight without being in it. Numbers
+## here are impressions - how many bodies, roughly how far along - not the
+## concrete state, which only joining (or believing somebody) provides.
+func nearest_battle_for(who) -> Dictionary:
+	var best: Dictionary = {}
+	var best_d: float = 1e9
+	for battle in active_battles:
+		if battle.finished:
+			continue
+		var d: float = who.global_position.distance_to(battle.position)
+		if d > Cfg.sense_radius or d >= best_d:
+			continue
+		if battle.has_participant(who.id):
+			continue
+		best_d = d
+		var impression: Dictionary = battle.public_impression()
+		var joined: bool = false
+
+		# Only a participant sees real HP. Everyone else gets what they were
+		# told, or a guess from the noise of it.
+		var weakest: float = 0.5
+		var prize: float = 0.4
+		var danger: float = 0.5
+		var grudge: float = 0.0
+		var ally_calling: float = 0.0
+		if who is TrainerAgent:
+			var claim = who.brain.beliefs.recall(battle.battle_id, BeliefStore.BATTLE_CLAIM)
+			if claim != null and typeof(claim) == TYPE_DICTIONARY:
+				weakest = float((claim as Dictionary).get("weakest_hp", 0.5))
+				joined = true
+			for pid in impression["ids"]:
+				var trust: float = who.brain.beliefs.trust_in(int(pid))
+				grudge = maxf(grudge, maxf(0.0, -trust))
+				if who.brain.beliefs.recall(int(pid), BeliefStore.INTENT_HELP) != null:
+					ally_calling = maxf(ally_calling, clampf(0.5 + trust, 0.0, 1.0))
+				var entity = entity_by_id(int(pid))
+				if entity != null:
+					prize = maxf(prize, clampf(entity.party_power() / 3000.0, 0.0, 1.0))
+					danger = maxf(danger, clampf(entity.party_power()
+						/ maxf(1.0, who.party_power()) - 1.0, 0.0, 1.0))
+
+		best = {
+			"id": battle.battle_id,
+			"distance": d,
+			"in_range": d <= Cfg.interject_range,
+			"participants": int(impression["participants"]),
+			"turn": int(impression["turn"]),
+			"weakest_hp": weakest,
+			"prize": prize,
+			"danger": danger,
+			"grudge": grudge,
+			"ally_calling": ally_calling,
+			"informed": joined,
+		}
+	return best
+
+
+## An agent asks to join a fight already in progress.
+func request_interjection(who, battle_id: int) -> bool:
+	if who == null or not who.is_available():
+		return false
+	for battle in active_battles:
+		if battle.battle_id != battle_id or battle.finished:
+			continue
+		if who.global_position.distance_to(battle.position) > Cfg.interject_range:
+			return false
+		if battle.has_participant(who.id):
+			return false
+		var joined: bool = battle.join({
+			"label": who.display_name, "entity_id": who.id, "entity": who,
+			"party": who.battle_party() if who is TrainerAgent else [who.mon],
+			"is_wild": who is WildAgent,
+			"policy": who.brain.battle_policy() if who is TrainerAgent else _wild_policy(),
+		})
+		if joined:
+			interjections_total += 1
+			who.begin_battle()
+			if who is TrainerAgent:
+				who.battle_ref = battle
+				# Being here is the only way to learn what is actually going on.
+				_record_observation(who, battle)
+		return joined
+	return false
+
+
+## Write the true state of a fight into the joiner's beliefs. This is the point
+## of the whole mechanic: hearsay about a battle is cheap and often wrong, and
+## walking into it is what makes the information concrete.
+func _record_observation(who: TrainerAgent, battle) -> void:
+	var state: Dictionary = battle.observed_state(who.id)
+	var weakest: float = 1.0
+	for row in state["participants"]:
+		weakest = minf(weakest, float(row["hp"]))
+		var pid: int = int(row["id"])
+		if pid == who.id:
+			continue
+		who.brain.beliefs.observe(pid, BeliefStore.PARTY_SIZE, int(row["party"]),
+			Chronicle.sim_time)
+	who.brain.beliefs.observe(battle.battle_id, BeliefStore.BATTLE_CLAIM,
+		{"weakest_hp": weakest, "participants": state["participants"].size(),
+			"turn": int(state["turn"])}, Chronicle.sim_time)
+	Chronicle.write(Chronicle.BATTLE, "observed",
+		"%s sees battle #%d first-hand: %d participants, weakest at %d%%." % [
+			who.display_name, battle.battle_id, state["participants"].size(),
+			int(weakest * 100.0)],
+		{"agent": who.id, "battle": battle.battle_id, "state": state}, [who.id])
+
+
+func _wild_policy() -> Dictionary:
+	return {"aggression": 0.95, "status_pref": 0.35, "risk": 0.85,
+		"switch_threshold": 1.0, "temperature": 0.4, "focus_threat": 0.55,
+		"battle_loyalty": 0.0}
+
+
+# ------------------------------------------------------------------- intents
+## A call for help goes out to everyone in earshot. What it claims about the
+## fight may be a fabrication.
+func broadcast_help(caller: TrainerAgent, claim: Dictionary) -> void:
+	help_calls_total += 1
+	var heard: Array = []
+	for t in alive_trainers():
+		if t == caller or t.in_battle:
+			continue
+		if t.global_position.distance_to(caller.global_position) > Cfg.sense_radius:
+			continue
+		t.receive_help_call(caller, claim)
+		heard.append(t.id)
+	var truthful: bool = bool(claim.get("truthful", true))
+	if not truthful:
+		caller.lies_told += 1
+	Chronicle.write(Chronicle.DECEIT if not truthful else Chronicle.SHARE,
+		"help_call",
+		"%s calls for help from battle #%s, claiming they are %s%s. %d hear it." % [
+			caller.display_name, str(claim.get("battle", -1)),
+			"winning" if bool(claim.get("claim_winning", false)) else "losing",
+			"" if truthful else " (they are not)", heard.size()],
+		{"caller": caller.id, "battle": claim.get("battle", -1),
+			"claim_winning": claim.get("claim_winning", false),
+			"truthful": truthful, "heard_by": heard}, [caller.id] + heard)
+
+
+func deliver_pledge(giver: TrainerAgent, receiver, sincere: bool) -> void:
+	if not (receiver is TrainerAgent):
+		return
+	pledges_total += 1
+	if not sincere:
+		giver.lies_told += 1
+	receiver.receive_pledge(giver, sincere)
+	Chronicle.write(Chronicle.DECEIT if not sincere else Chronicle.SHARE, "pledge",
+		"%s promises %s a Pokemon if they come to them%s." % [
+			giver.display_name, receiver.display_name,
+			"" if sincere else " - and has no intention of handing one over"],
+		{"giver": giver.id, "receiver": receiver.id, "sincere": sincere,
+			"giver_party": giver.party.size()}, [giver.id, receiver.id])
+
+
 # ------------------------------------------------------------------- rounds
 func _begin_round(index: int) -> void:
 	round_index = index
@@ -250,6 +446,21 @@ func _begin_round(index: int) -> void:
 
 
 func _end_round() -> void:
+	# Any fight still running when the bell goes is decided on the spot.
+	_force_resolve_battles("round ended")
+
+	# Promises come due at the bell.
+	for t in alive_trainers():
+		t.settle_pledges(round_index)
+
+	# Now the reckoning: anyone who could not find a Pokemon is out.
+	for t in alive_trainers():
+		t.refresh_downed(round_index)
+		if t.downed:
+			t.brain.reward(-2.5, "eliminated", {"round": round_index})
+			t.eliminate(round_index, t.eliminated_by,
+				"could not replace their party before round %d ended" % round_index)
+
 	var survivors: Array = alive_trainers()
 
 	# Nothing has healed for the whole round. Everything that is still standing
@@ -513,8 +724,15 @@ func _run_decisions(delta: float) -> void:
 			return
 		_decision_cursor = (_decision_cursor + 1) % entities.size()
 		var e = entities[_decision_cursor]
-		if not is_instance_valid(e) or not e.alive or e.in_battle:
+		if not is_instance_valid(e) or not e.alive:
 			continue
+		# Rampagers in a fight have nothing to decide; trainers do - they can
+		# still call for help.
+		if e.in_battle:
+			# Mid-fight the only decision left is whether to shout, so skip the
+			# tick entirely until that is even possible.
+			if e is WildAgent or not e.can_call_help():
+				continue
 		e.decision_tick(_neighbours_of(e), info, step)
 
 
@@ -693,7 +911,8 @@ func _name_of(entity_id: int) -> String:
 
 
 # -------------------------------------------------------------------- battles
-## Attacker asks for a fight. Returns true if one actually ran.
+## Attacker asks to open a fight. It does not resolve here - it starts, and
+## then runs in the world for as long as it takes.
 func request_battle(attacker, defender) -> bool:
 	if attacker == null or defender == null:
 		return false
@@ -711,56 +930,93 @@ func request_battle(attacker, defender) -> bool:
 	attacker.begin_battle()
 	defender.begin_battle()
 
-	var policy_a: Dictionary = attacker.brain.battle_policy() if attacker is TrainerAgent else {
-		"aggression": 0.95, "status_pref": 0.35, "risk": 0.85,
-		"switch_threshold": 1.0, "temperature": 0.4}
-	var policy_b: Dictionary = defender.brain.battle_policy() if defender is TrainerAgent else {
-		"aggression": 0.95, "status_pref": 0.35, "risk": 0.85,
-		"switch_threshold": 1.0, "temperature": 0.4}
-
-	var result: Dictionary = BattleEngine.fight(
-		{"label": attacker.display_name, "entity_id": attacker.id,
+	var midpoint: Vector3 = (attacker.global_position + defender.global_position) * 0.5
+	var battle = BattleEngine.open(
+		{"label": attacker.display_name, "entity_id": attacker.id, "entity": attacker,
 			"party": attacker.battle_party() if attacker is TrainerAgent else [attacker.mon],
-			"is_wild": attacker is WildAgent, "policy": policy_a},
-		{"label": defender.display_name, "entity_id": defender.id,
+			"is_wild": attacker is WildAgent,
+			"policy": attacker.brain.battle_policy() if attacker is TrainerAgent else _wild_policy()},
+		{"label": defender.display_name, "entity_id": defender.id, "entity": defender,
 			"party": defender.battle_party() if defender is TrainerAgent else [defender.mon],
-			"is_wild": defender is WildAgent, "policy": policy_b},
-		Rng.fork("battle_%d" % battles_run), battles_run)
+			"is_wild": defender is WildAgent,
+			"policy": defender.brain.battle_policy() if defender is TrainerAgent else _wild_policy()},
+		Rng.fork("battle_%d" % battles_run), battles_run, midpoint, round_index)
 
-	var winner_index: int = int(result["winner"])
-	var victor = null
-	var loser = null
-	if winner_index == 0:
-		victor = attacker
-		loser = defender
-	elif winner_index == 1:
-		victor = defender
-		loser = attacker
-
-	attacker.end_battle(victor == attacker)
-	defender.end_battle(victor == defender)
-
-	if victor != null:
-		_apply_spoils(victor, loser, result)
-	else:
-		_reward(attacker, -0.1, "battle_draw", {"battle": battles_run})
-		_reward(defender, -0.1, "battle_draw", {"battle": battles_run})
-		Chronicle.write(Chronicle.BATTLE, "draw",
-			"Battle #%d between %s and %s ended without a victor." % [
-				battles_run, attacker.display_name, defender.display_name],
-			{"battle": battles_run}, [attacker.id, defender.id])
-
-	battle_resolved.emit(result)
-	roster_changed.emit()
+	if attacker is TrainerAgent:
+		attacker.battle_ref = battle
+	if defender is TrainerAgent:
+		defender.battle_ref = battle
+	active_battles.append(battle)
 	return true
 
 
-## The victor takes a Pokemon; the loser may leave the game.
+## A fight has ended. Release everyone, then hand out the spoils.
+func _settle_battle(battle) -> void:
+	var result: Dictionary = battle.result()
+	if result.is_empty():
+		result = battle.force_resolve("cleanup")
+
+	var victor_id: int = int(result.get("victor", -1))
+	var loser_id: int = int(result.get("loser", -1))
+	var victor = entity_by_id(victor_id)
+	var loser = entity_by_id(loser_id)
+
+	for pid in result.get("participant_ids", []):
+		var e = entity_by_id(int(pid))
+		if e == null:
+			continue
+		if e is TrainerAgent:
+			e.battle_ref = null
+		e.end_battle(int(pid) == victor_id)
+
+	# An interjector who lands the killing blow takes the prize from under the
+	# original attacker. That is the whole reason to arrive late.
+	var vi: int = battle.index_of_entity(victor_id)
+	var stolen_kill: bool = vi >= 0 and not battle.sides[vi].is_original
+	if stolen_kill:
+		kills_stolen_total += 1
+		if victor is TrainerAgent:
+			victor.kills_stolen += 1
+		Chronicle.write(Chronicle.STEAL, "kill_stolen",
+			"%s arrived late to battle #%d and took the kill." % [
+				victor.display_name if victor != null else "someone",
+				int(result.get("battle", 0))],
+			{"victor": victor_id, "loser": loser_id,
+				"battle": result.get("battle", 0)}, [victor_id, loser_id])
+
+	if victor != null and loser != null:
+		_apply_spoils(victor, loser, result)
+	else:
+		Chronicle.write(Chronicle.BATTLE, "no_spoils",
+			"Battle #%s ended with nobody able to claim it." % str(result.get("battle", 0)),
+			result)
+
+	# Everyone who took part gets a slice of credit for how it went.
+	for row in result.get("participants", []):
+		var e2 = entity_by_id(int(row["id"]))
+		if not (e2 is TrainerAgent):
+			continue
+		if int(row["id"]) == victor_id or int(row["id"]) == loser_id:
+			continue
+		var contribution: float = clampf(float(row["damage_dealt"]) / 400.0, 0.0, 1.0)
+		e2.brain.reward(0.15 + 0.35 * contribution, "battle_participation",
+			{"battle": result.get("battle", 0), "kos": row["kos"]})
+
+	for t in trainers:
+		if t.alive:
+			t.refresh_downed(round_index)
+
+	battle_resolved.emit(result)
+	roster_changed.emit()
+
+
+## The victor takes a Pokemon from whoever went down; the loser may leave the
+## game, or may have a round to find a replacement.
 func _apply_spoils(victor, loser, result: Dictionary) -> void:
 	var prize: PokemonInstance = _choose_prize(victor, loser)
+	var battle_no: int = int(result.get("battle", 0))
 
 	if victor is TrainerAgent and loser is WildAgent:
-		# Felling a rampager recruits it.
 		var beast: PokemonInstance = loser.mon
 		loser.eliminate(round_index, victor.id, "defeated by %s" % victor.display_name)
 		if beast != null:
@@ -769,33 +1025,31 @@ func _apply_spoils(victor, loser, result: Dictionary) -> void:
 			victor.rampagers_felled += 1
 			var taken: bool = victor.offer_pokemon(beast, "wild")
 			Chronicle.write(Chronicle.STEAL, "recruited" if taken else "recruit_declined",
-				"%s subdued %s and %s (BST %d, Lv%d)." % [
+				"%s put down %s and %s (BST %d, Lv%d)." % [
 					victor.display_name, loser.display_name,
-					"added it to their party" if taken else "left it where it fell",
+					"took it into their party" if taken else "left it where it fell",
 					beast.bst(), beast.level],
-				{"victor": victor.id, "rampager": loser.id, "species": beast.species_id,
-					"bst": beast.bst(), "level": beast.level, "taken": taken,
+				{"victor": victor.id, "rampager": loser.id, "battle": battle_no,
+					"species": beast.species_id, "bst": beast.bst(),
+					"level": beast.level, "taken": taken,
 					"party_size_now": victor.party.size()}, [victor.id, loser.id])
 		_reward(victor, 1.35, "felled_rampager",
 			{"rampager": loser.id, "bst": beast.bst() if beast != null else 0})
-		roster_changed.emit()
 		return
 
 	if victor is WildAgent and loser is TrainerAgent:
-		# The rampager devours one of the trainer's Pokemon and heals.
 		if prize != null:
 			loser.lose_pokemon(prize)
 			Chronicle.write(Chronicle.STEAL, "devoured",
 				"%s tore %s's %s away for good." % [victor.display_name,
 					loser.display_name, Dex.species_name(prize.species_id)],
-				{"rampager": victor.id, "trainer": loser.id,
+				{"rampager": victor.id, "trainer": loser.id, "battle": battle_no,
 					"species": prize.species_id, "level": prize.level,
 					"party_size_now": loser.party.size()}, [victor.id, loser.id])
 		if victor.mon != null:
 			victor.mon.heal(int(float(victor.mon.max_hp()) * 0.5))
 		_reward(loser, -1.15, "lost_to_rampager", {"rampager": victor.id})
 		_check_elimination(loser, victor.id, "overwhelmed by %s" % victor.display_name)
-		roster_changed.emit()
 		return
 
 	if victor is TrainerAgent and loser is TrainerAgent:
@@ -804,8 +1058,6 @@ func _apply_spoils(victor, loser, result: Dictionary) -> void:
 			loser.lose_pokemon(prize)
 			claimed = victor.offer_pokemon(prize, "stolen")
 			if not claimed:
-				# A full party that will not make room lets the prize go. The
-				# loser does not get it back - it simply leaves the game.
 				Chronicle.write(Chronicle.PARTY, "prize_forfeited",
 					"%s takes nothing from %s: their party is full." % [
 						victor.display_name, loser.display_name],
@@ -815,12 +1067,13 @@ func _apply_spoils(victor, loser, result: Dictionary) -> void:
 				"%s claimed %s's %s (Lv%d, BST %d) as the spoils of battle #%d." % [
 					victor.display_name, loser.display_name,
 					Dex.species_name(prize.species_id), prize.level, prize.bst(),
-					int(result["battle"])],
+					battle_no],
 				{
-					"victor": victor.id, "loser": loser.id,
+					"victor": victor.id, "loser": loser.id, "battle": battle_no,
 					"species": prize.species_id, "level": prize.level,
-					"bst": prize.bst(), "uid": prize.uid,
+					"bst": prize.bst(), "uid": prize.uid, "claimed": claimed,
 					"original_owner": prize.original_owner_id,
+					"interjectors": int(result.get("interjectors", 0)),
 					"victor_party_now": victor.party.size(),
 					"loser_party_now": loser.party.size(),
 				}, [victor.id, loser.id])
@@ -831,18 +1084,14 @@ func _apply_spoils(victor, loser, result: Dictionary) -> void:
 			{"loser": loser.id, "prize": prize.species_id if prize != null else ""})
 		_reward(loser, -1.0 - 0.4 * prize_value, "lost_battle",
 			{"victor": victor.id, "prize": prize.species_id if prize != null else ""})
-		# Losing changes how the loser feels about the winner.
 		loser.brain.beliefs.adjust_trust(victor.id, -0.35)
 		loser.brain.beliefs.observe(victor.id, BeliefStore.DEFEATED_BY, victor.id,
 			Chronicle.sim_time)
 		_check_elimination(loser, victor.id, "defeated by %s" % victor.display_name)
-		roster_changed.emit()
 		return
 
-	# Rampager versus rampager: the loser is simply removed.
 	if victor is WildAgent and loser is WildAgent:
 		loser.eliminate(round_index, victor.id, "killed by %s" % victor.display_name)
-		roster_changed.emit()
 
 
 ## Which Pokemon the victor takes. Greedy agents grab raw power; cautious ones
@@ -867,10 +1116,18 @@ func _choose_prize(victor, loser) -> PokemonInstance:
 	return best
 
 
+## Losing your last Pokemon no longer ends you on the spot. You are *downed*,
+## and you have until the round closes to buy one at the well or persuade
+## somebody to hand one over. That window is what makes pledges and gifts worth
+## anything at all.
 func _check_elimination(agent: TrainerAgent, by: int, reason: String) -> void:
 	if agent.party.is_empty():
-		agent.brain.reward(-2.5, "eliminated", {"by": by, "round": round_index})
-		agent.eliminate(round_index, by, reason)
+		agent.refresh_downed(round_index)
+		Chronicle.write(Chronicle.PARTY, "on_the_brink",
+			"%s is out of Pokemon (%s) and has until the end of round %d." % [
+				agent.display_name, reason, round_index],
+			{"agent": agent.id, "by": by, "reason": reason,
+				"money": agent.money, "round": round_index}, [agent.id, by])
 
 
 func _reward(agent, value: float, tag: String, detail: Dictionary) -> void:
@@ -918,6 +1175,12 @@ func alive_wilds() -> Array:
 
 # --------------------------------------------------------------------- finish
 func _finish() -> void:
+	# Nothing is left hanging: any fight still running is decided now.
+	_force_resolve_battles("run ended")
+	for t in alive_trainers():
+		t.refresh_downed(round_index)
+		if t.downed:
+			t.eliminate(round_index, t.eliminated_by, "ended the run with no Pokemon")
 	phase = Phase.DONE
 	Chronicle.phase = "finished"
 	set_process(false)
@@ -985,6 +1248,13 @@ func _start_next_generation() -> void:
 	trainers.clear()
 	wilds.clear()
 	_busy.clear()
+	active_battles.clear()
+	interjections_total = 0
+	kills_stolen_total = 0
+	help_calls_total = 0
+	pledges_total = 0
+	pledges_broken_total = 0
+	SpeciesSprites.clear()
 	if world != null and is_instance_valid(world):
 		remove_child(world)
 		world.queue_free()
@@ -1042,6 +1312,7 @@ func _build_report(survivors: Array, standings: Array) -> Dictionary:
 		"sim_time": snappedf(elapsed, 0.1),
 		"deception": {"lies_told": lies, "truths_told": truths, "lies_caught": caught},
 		"economy": _economy_totals(),
+		"combat": _battle_totals(),
 		"learning": {
 			"total_decisions": decisions,
 			"total_nn_updates": nn_updates,
@@ -1105,6 +1376,37 @@ func _economy_totals() -> Dictionary:
 		"items_used": items_used, "held_items_equipped": held,
 		"pokemon_released": releases, "prizes_declined": declined,
 		"well_visits": visits, "well_ticks": ticks,
+	}
+
+
+## How the new battle rules actually played out.
+func _battle_totals() -> Dictionary:
+	var recoveries: int = 0
+	var downed_now: int = 0
+	var kept: int = 0
+	var broken: int = 0
+	var interjected: int = 0
+	var stolen: int = 0
+	for t in trainers:
+		recoveries += t.recoveries
+		kept += t.pledges_kept
+		broken += t.pledges_broken
+		interjected += t.interjections
+		stolen += t.kills_stolen
+		if t.alive and t.downed:
+			downed_now += 1
+	return {
+		"battles": battles_run,
+		"interjections": interjections_total,
+		"kills_stolen": kills_stolen_total,
+		"help_calls": help_calls_total,
+		"pledges_made": pledges_total,
+		"pledges_kept": kept,
+		"pledges_broken": broken,
+		"agent_interjections": interjected,
+		"recoveries_from_downed": recoveries,
+		"still_downed": downed_now,
+		"running_at_end": active_battles.size(),
 	}
 
 

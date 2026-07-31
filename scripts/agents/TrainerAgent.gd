@@ -33,10 +33,28 @@ var director: Node
 
 var alive: bool = true
 var in_battle: bool = false
+## The battle this trainer is currently inside, if any.
+var battle_ref = null
+## Out of Pokemon but not out of the game: a downed trainer has until the end of
+## the round to buy one at the well or be handed one by somebody else.
+var downed: bool = false
+var downed_at_round: int = -1
+var recoveries: int = 0
+## Promises made to us, and by us, so a broken one can be caught.
+var pledges_received: Dictionary = {}
+var pledges_made: Dictionary = {}
+var pledges_kept: int = 0
+var pledges_broken: int = 0
+var help_calls_heard: int = 0
+var help_calls_made: int = 0
+var _help_cooldown: float = 0.0
+var interjections: int = 0
+var kills_stolen: int = 0
 var eliminated_at_round: int = -1
 var eliminated_by: int = -1
 
 var billboard: Billboard
+var followers: FollowerTrail
 var stream: RandomStream
 
 # --- movement -------------------------------------------------------------
@@ -119,6 +137,13 @@ func setup(agent_id: int, agent_name: String, starting_party: Array,
 	billboard.setup(SpriteFactory.trainer_texture(agent_id * 2654435761 + 17), 1.7, 2.5)
 	add_child(billboard)
 	billboard.set_bar(1.0)
+
+	# The party walks behind its trainer, drawn with the species' own artwork.
+	followers = FollowerTrail.new()
+	followers.name = "Followers"
+	followers.owner_id = agent_id
+	add_child(followers)
+	followers.sync_party(party, global_position)
 
 
 # ------------------------------------------------------------------- queries
@@ -211,7 +236,37 @@ func total_kos() -> int:
 
 
 func is_available() -> bool:
-	return alive and not in_battle and not alive_party().is_empty()
+	return alive and not in_battle and not downed and not alive_party().is_empty()
+
+
+## Nothing left to send out. Called by the director whenever the party changes.
+func refresh_downed(round_index: int) -> bool:
+	var empty: bool = party.is_empty()
+	if empty and not downed:
+		downed = true
+		downed_at_round = round_index
+		if billboard != null:
+			billboard.set_tint(Color(0.55, 0.52, 0.62))
+			billboard.set_outline(Color(0.5, 0.1, 0.12), 1.6)
+		Chronicle.write(Chronicle.PARTY, "downed",
+			"%s has no Pokemon left and must find one before round %d ends." % [
+				display_name, round_index],
+			{"agent": id, "round": round_index, "money": money}, [id])
+		brain.reward(-1.4, "lost_last_pokemon", {"round": round_index})
+		state_changed.emit(self)
+	elif not empty and downed:
+		downed = false
+		recoveries += 1
+		if billboard != null:
+			billboard.set_tint(Color.WHITE)
+			billboard.set_outline(Color(0.05, 0.04, 0.09), 1.0)
+		Chronicle.write(Chronicle.PARTY, "recovered",
+			"%s is back in the game with %s." % [display_name, party[0].short()],
+			{"agent": id, "round": round_index, "species": party[0].species_id,
+				"recoveries": recoveries}, [id])
+		brain.reward(1.6, "recovered_from_downed", {"round": round_index})
+		state_changed.emit(self)
+	return downed
 
 
 ## Move if we can, and if the direct line is blocked by a step too tall, try
@@ -272,14 +327,21 @@ func advance(delta: float) -> void:
 
 	if billboard != null:
 		billboard.set_bar(party_hp_fraction())
+	if followers != null:
+		followers.sync_party(party, global_position)
+		followers.advance(delta, global_position)
 
 
 # ------------------------------------------------------------------ decisions
 ## Called by the director at Cfg.decision_hz, staggered by decision_phase.
 func decision_tick(neighbours: Array, round_info: Dictionary, delta: float) -> void:
-	if not alive or in_battle:
+	if not alive:
 		return
+	# Being in a fight does not make you mute. A trainer mid-battle still gets a
+	# decision tick - it is just that almost nothing is legal except shouting,
+	# which is exactly the situation in which shouting is worth something.
 	battle_cooldown = maxf(0.0, battle_cooldown - delta)
+	_help_cooldown = maxf(0.0, _help_cooldown - delta)
 	for key in _share_cooldowns.keys():
 		_share_cooldowns[key] = maxf(0.0, float(_share_cooldowns[key]) - delta)
 	brain.beliefs.decay(delta, brain.gene("trust_decay"))
@@ -418,6 +480,7 @@ func _sense_terrain() -> void:
 func _build_context(observed: Array, round_info: Dictionary) -> Dictionary:
 	var neighbours: Array = []
 	for n in observed:
+		var other = n["entity"]
 		neighbours.append({
 			"id": int(n["id"]),
 			"distance": float(n["distance"]),
@@ -425,6 +488,9 @@ func _build_context(observed: Array, round_info: Dictionary) -> Dictionary:
 			"power": float(n["estimate"]),
 			"approaching": float(n["approaching"]),
 			"can_receive": bool(n["can_receive"]),
+			"in_battle": bool(other.in_battle) if "in_battle" in other else false,
+			"is_downed": 1.0 if ("downed" in other and other.downed) else 0.0,
+			"i_pledged": 1.0 if pledges_made.has(int(n["id"])) else 0.0,
 		})
 	var living: int = alive_party().size()
 	var at_well: bool = world != null and world.at_well(global_position)
@@ -444,7 +510,20 @@ func _build_context(observed: Array, round_info: Dictionary) -> Dictionary:
 		well_ticks += 1
 	_at_well_last_tick = at_well
 
+	var nearest_battle: Dictionary = {}
+	if director != null and director.has_method("nearest_battle_for"):
+		nearest_battle = director.nearest_battle_for(self)
+
 	return {
+		"battle": {
+			"in_battle": in_battle,
+			"my_hp": party_hp_fraction(),
+			"nearest": nearest_battle,
+		},
+		"social": {
+			"help_calls": help_calls_heard,
+			"pledges": pledges_received.size(),
+		},
 		"economy": {
 			"money": money,
 			"bag_count": bag_count(),
@@ -459,8 +538,10 @@ func _build_context(observed: Array, round_info: Dictionary) -> Dictionary:
 			"heal_need": heal_need(),
 			"cheapest_price": ItemCatalog.cheapest_price(),
 			"comfortable_purse": Cfg.comfortable_purse,
+			"can_buy_pokemon": money >= Cfg.pokemon_price_floor and not party_is_full(),
 		},
 		"self": {
+			"downed": downed,
 			"hp": party_hp_fraction(),
 			"party_size": party.size(),
 			"avg_level": average_level(),
@@ -473,8 +554,8 @@ func _build_context(observed: Array, round_info: Dictionary) -> Dictionary:
 		"legal": {
 			# Round one bans nothing. It is a grace period only in that no
 			# rampagers have been released yet.
-			"attack": battle_cooldown <= 0.0 and living > 0,
-			"share": true,
+			"attack": battle_cooldown <= 0.0 and living > 0 and not in_battle,
+			"share": not in_battle,
 		},
 	}
 
@@ -578,6 +659,33 @@ func _execute(decision: Dictionary, observed: Array, round_info: Dictionary) -> 
 			move_mode = "hold"
 			_gift_money(target)
 
+		AgentBrain.Action.INTERJECT:
+			move_mode = "toward"
+			move_target_id = -1
+			if director != null and director.has_method("battle_position"):
+				move_target_pos = director.battle_position(target_id)
+			if director != null and director.has_method("request_interjection"):
+				if director.request_interjection(self, target_id):
+					interjections += 1
+
+		AgentBrain.Action.CALL_HELP:
+			move_mode = "hold"
+			_call_for_help()
+
+		AgentBrain.Action.PLEDGE:
+			if target.is_empty():
+				move_mode = "wander"
+				return
+			move_mode = "hold"
+			_pledge_pokemon(target)
+
+		AgentBrain.Action.GIVE_MON:
+			if target.is_empty():
+				move_mode = "wander"
+				return
+			move_mode = "hold"
+			_hand_over_pokemon(target)
+
 		AgentBrain.Action.ATTACK:
 			if target.is_empty():
 				move_mode = "wander"
@@ -588,6 +696,170 @@ func _execute(decision: Dictionary, observed: Array, round_info: Dictionary) -> 
 			if float(target["distance"]) <= Cfg.interact_range and battle_cooldown <= 0.0:
 				if director != null and director.has_method("request_battle"):
 					director.request_battle(self, target["entity"])
+
+
+# ------------------------------------------------------------------ intents
+## Shout from inside a fight. The request is genuine - the *description* of the
+## fight attached to it need not be, and an agent that has learned to bait
+## rivals into a losing battle will send a rosy one.
+func can_call_help() -> bool:
+	return _help_cooldown <= 0.0
+
+
+func _call_for_help() -> void:
+	if battle_ref == null or not is_instance_valid_battle():
+		return
+	if _help_cooldown > 0.0:
+		return
+	_help_cooldown = Cfg.help_call_cooldown
+	help_calls_made += 1
+	var honest_state: float = battle_ref.observed_state(id).get("participants", []).size()
+	var losing: bool = party_hp_fraction() < 0.5
+	var deceive: bool = stream.chance(brain.lie_probability())
+	var claim: Dictionary = {
+		"battle": battle_ref.battle_id,
+		"position": global_position,
+		"claim_winning": deceive if losing else not losing,
+		"participants": int(honest_state),
+		"truthful": not deceive,
+	}
+	if director != null and director.has_method("broadcast_help"):
+		director.broadcast_help(self, claim)
+
+
+func is_instance_valid_battle() -> bool:
+	return battle_ref != null and not battle_ref.finished
+
+
+## Promise a Pokemon to somebody, to bring them into range. Kept or not.
+func _pledge_pokemon(target: Dictionary) -> void:
+	var other = target["entity"]
+	if not (other is TrainerAgent):
+		return
+	var target_id: int = int(target["id"])
+	if float(_share_cooldowns.get(target_id, 0.0)) > 0.0:
+		return
+	_share_cooldowns[target_id] = Cfg.share_cooldown
+	# An honest agent means it; a deceitful one is simply setting a hook.
+	var sincere: bool = not stream.chance(brain.lie_probability())
+	pledges_made[target_id] = {"sincere": sincere, "at": Chronicle.sim_time}
+	if director != null and director.has_method("deliver_pledge"):
+		director.deliver_pledge(self, other, sincere)
+
+
+## A promise that was never kept is a lie like any other - it just takes time to
+## become one. Anything still outstanding at the round boundary is called in.
+func settle_pledges(round_index: int) -> void:
+	if pledges_made.is_empty():
+		return
+	var outstanding: Array = pledges_made.keys()
+	for target_id in outstanding:
+		pledges_broken += 1
+		var promise: Dictionary = pledges_made[target_id]
+		var other = director.trainer_by_id(int(target_id)) if director != null else null
+		Chronicle.write(Chronicle.DECEIT, "pledge_broken",
+			"%s promised %s a Pokemon in round %d and never handed one over%s." % [
+				display_name,
+				other.display_name if other != null else "entity %d" % int(target_id),
+				round_index,
+				"" if bool(promise.get("sincere", true)) else " - it was never meant"],
+			{"giver": id, "receiver": int(target_id), "round": round_index,
+				"was_sincere": bool(promise.get("sincere", true)),
+				"party_size": party.size()}, [id, int(target_id)])
+		if other != null and is_instance_valid(other):
+			other.brain.beliefs.adjust_trust(id, -0.4 - 0.3 * other.brain.gene("grudge_weight"))
+			other.brain.beliefs.observe(id, BeliefStore.IS_LIAR, true, Chronicle.sim_time)
+			other.lies_detected += 1
+			other.brain.reward(0.15, "caught_broken_promise", {"by": id})
+		brain.reward(-0.35, "broke_promise", {"to": int(target_id)})
+	pledges_made.clear()
+
+
+func receive_pledge(from: TrainerAgent, sincere: bool) -> void:
+	pledges_received[from.id] = {"at": Chronicle.sim_time, "sincere": sincere}
+	brain.beliefs.hear(from.id, BeliefStore.INTENT_PLEDGE, true, from.id,
+		brain.gene("credulity"), sincere, Chronicle.sim_time)
+
+
+func receive_help_call(from: TrainerAgent, claim: Dictionary) -> void:
+	help_calls_heard += 1
+	brain.beliefs.hear(from.id, BeliefStore.INTENT_HELP, claim,
+		from.id, brain.gene("credulity"), bool(claim.get("truthful", true)),
+		Chronicle.sim_time)
+
+
+## Hand a Pokemon to another trainer. The only route back for a downed player
+## other than buying one, and the only reason a pledge is worth anything.
+func _hand_over_pokemon(target: Dictionary) -> void:
+	var other = target["entity"]
+	if not (other is TrainerAgent) or party.size() < 2:
+		return
+	var gift: PokemonInstance = brain.choose_sacrifice(party)
+	if gift == null:
+		return
+	var promised: bool = pledges_made.has(other.id)
+	party.erase(gift)
+	var taken: bool = other.offer_pokemon(gift, "given")
+	if not taken:
+		party.append(gift)
+		return
+	if promised:
+		pledges_kept += 1
+		pledges_made.erase(other.id)
+
+	Chronicle.write(Chronicle.PARTY, "handed_over",
+		"%s hands %s to %s%s." % [display_name, gift.short(), other.display_name,
+			" (keeping a promise)" if promised else ""],
+		{"giver": id, "receiver": other.id, "species": gift.species_id,
+			"level": gift.level, "promised": promised,
+			"receiver_was_downed": other.downed,
+			"giver_party_now": party.size()}, [id, other.id])
+	# Giving one up costs now; whether it ever pays is for selection to decide.
+	brain.reward(-0.25 + (0.9 if other.downed else 0.0), "gave_pokemon",
+		{"to": other.id, "was_downed": other.downed})
+	other.brain.reward(1.2, "received_pokemon", {"from": id})
+	other.brain.beliefs.adjust_trust(id, 0.4)
+	state_changed.emit(self)
+
+
+## Buy a Pokemon from the well. This is the other way back from being downed.
+func buy_pokemon_at_well() -> bool:
+	if world == null or not world.at_well(global_position):
+		return false
+	if party_is_full():
+		return false
+	var budget: int = money
+	if budget < Cfg.pokemon_price_floor:
+		return false
+	# The well offers what the purse can reach: richer trainers get better.
+	var affordable_bst: float = clampf(float(budget) / maxf(0.01, Cfg.pokemon_price_per_bst),
+		200.0, 720.0)
+	var rng: RandomStream = stream
+	var sid: String = Dex.random_species_near_bst(rng, affordable_bst, 60.0)
+	var price: int = maxi(Cfg.pokemon_price_floor,
+		int(float(Dex.bst_of(sid)) * Cfg.pokemon_price_per_bst))
+	if price > money:
+		return false
+	var level: int = clampi(int(average_level()) if not party.is_empty()
+		else Cfg.start_level_max, 5, 100)
+	var mon: PokemonInstance = PokemonInstance.create(sid, level, rng, "well")
+	money -= price
+	money_spent += price
+	purchases += 1
+	party.append(mon)
+	mon.owner_id = id
+	mon.original_owner_id = id
+
+	Chronicle.write(Chronicle.ECONOMY, "bought_pokemon",
+		"%s draws %s from the wishing well for %d%s." % [display_name, mon.short(),
+			price, " - back from the brink" if downed else ""],
+		{"agent": id, "species": sid, "level": level, "bst": Dex.bst_of(sid),
+			"price": price, "money_now": money, "was_downed": downed}, [id])
+	if billboard != null:
+		billboard.flash(1.0, Color(0.5, 0.95, 1.0))
+	brain.reward(1.1 if downed else 0.3, "bought_pokemon", {"species": sid, "price": price})
+	state_changed.emit(self)
+	return true
 
 
 # ---------------------------------------------------------------- the well
@@ -636,6 +908,11 @@ func _sacrifice_at_well() -> bool:
 func _purchase_at_well() -> bool:
 	if world == null or not world.at_well(global_position):
 		return false
+	# Nothing in the shop matters to a trainer with no Pokemon.
+	if downed or (party.size() < Cfg.party_slots and money > Cfg.pokemon_price_floor * 2
+			and stream.chance(0.15)):
+		if buy_pokemon_at_well():
+			return true
 	var affordable: Array = ItemCatalog.affordable(money)
 	if affordable.is_empty():
 		return false
@@ -1012,6 +1289,8 @@ func eliminate(round_index: int, by: int, reason: String) -> void:
 	eliminated_by = by
 	if billboard != null:
 		billboard.set_sprite_visible(false)
+	if followers != null:
+		followers.set_visible_trail(false)
 	visible = false
 	Chronicle.write(Chronicle.ELIMINATE, "eliminated",
 		"%s has been eliminated in round %d (%s)." % [display_name, round_index, reason],
@@ -1042,6 +1321,11 @@ func record() -> Dictionary:
 		"releases": releases, "recruits_declined": recruits_declined,
 		"items_used": items_used, "well_visits": well_visits,
 		"well_ticks": well_ticks,
+		"downed": downed, "downed_at_round": downed_at_round,
+		"recoveries": recoveries,
+		"interjections": interjections, "kills_stolen": kills_stolen,
+		"pledges_kept": pledges_kept, "pledges_broken": pledges_broken,
+		"help_calls_heard": help_calls_heard, "help_calls_made": help_calls_made,
 		"bag": bag.duplicate(),
 		"distance": snappedf(distance_travelled, 0.1),
 		"eliminated_round": eliminated_at_round,

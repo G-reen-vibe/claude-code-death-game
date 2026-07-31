@@ -1,11 +1,19 @@
 class_name BattleEngine
 extends RefCounted
-## A headless, deterministic single-battle engine in the Essentials mould.
+## A live, deterministic, multi-participant battle in the Essentials mould.
 ##
-## Runs a complete party-vs-party fight to a conclusion in one synchronous call,
-## because a hundred agents can start battles faster than any animation budget
-## allows. Everything the fight does is emitted to the Chronicle, so a battle
-## that took two milliseconds can still be read back turn by turn.
+## Battles are not instant. One is created when two entities engage, it then
+## takes a turn every Cfg.battle_turn_seconds of simulation time, and it sits in
+## the world at a position where anyone nearby can see it happening. **Any
+## entity in range may interject**, joining as a third, fourth or fifth
+## participant and attacking whichever target it likes.
+##
+## The fight ends when one of the two *original* participants can no longer
+## battle. The spoils go to whoever landed the final knockout - which may well
+## be an interjector who waited for the two openers to wear each other down.
+## That is the whole point: it makes arriving late a strategy the network can
+## discover, and it makes announcing "I am winning, come help me" a lie worth
+## telling.
 ##
 ## Implemented: full stat pipeline (IV/EV/nature/stages/status/ability/weather),
 ## gen-5+ damage formula, criticals, accuracy and evasion, STAB, the complete
@@ -44,6 +52,19 @@ class Combatant extends RefCounted:
 	var last_damage_category: String = ""
 	var acted_this_turn: bool = false
 
+	## One of the two who started this fight. The battle ends when one of them
+	## can no longer battle; everybody else is an interjector.
+	var is_original: bool = false
+	var joined_turn: int = 0
+	var defeated: bool = false
+	var entity = null
+	## Running tally, used to decide the spoils and to reward interjectors.
+	var kos_dealt: int = 0
+	var damage_dealt: int = 0
+	var damage_taken: int = 0
+	## Who this participant last chose to hit, and who last hit them.
+	var last_attacker: int = -1
+
 	func alive() -> Array:
 		var out: Array = []
 		for p in party:
@@ -62,6 +83,14 @@ class Combatant extends RefCounted:
 			return null
 		return party[active]
 
+	## Rough "how dangerous is this participant right now", used for targeting.
+	func threat_rating() -> float:
+		var total: float = 0.0
+		for p in party:
+			if not p.is_fainted():
+				total += p.power_score()
+		return maxf(1.0, total)
+
 	func total_hp_fraction() -> float:
 		if party.is_empty():
 			return 0.0
@@ -74,6 +103,7 @@ class Combatant extends RefCounted:
 # ------------------------------------------------------------------- state
 var stream: RandomStream
 var battle_id: int = 0
+## Every participant, originals first. Interjectors are appended as they join.
 var sides: Array = []
 var weather: String = ""
 var weather_turns: int = 0
@@ -85,75 +115,187 @@ var finished: bool = false
 var winner: int = -1
 var _verbose: bool = true
 
+## Where the fight is happening, so agents can see it and walk to it.
+var position: Vector3 = Vector3.ZERO
+var round_index: int = 0
+## Seconds until the next turn resolves.
+var _turn_clock: float = 0.0
+## Resolved once per turn: who each participant is swinging at.
+var _targets: PackedInt32Array = PackedInt32Array()
+## Entity id of whoever landed the last knockout, and of the original who fell.
+var last_ko_by: int = -1
+var loser_index: int = -1
+var result_cache: Dictionary = {}
+## Help calls raised from inside this battle, and by whom.
+var help_calls: Array = []
 
-## Entry point. `a` and `b` are
-##   {label, entity_id, party (Array[PokemonInstance]), is_wild, policy}
-## Returns a result dictionary; the parties are mutated in place, so the caller
-## sees the surviving HP, levels, evolutions and learned moves afterwards.
-static func fight(a: Dictionary, b: Dictionary, rng: RandomStream, id: int = 0) -> Dictionary:
-	var engine := BattleEngine.new()
-	return engine._run(a, b, rng, id)
+
+## Start a fight between two entities. It does not resolve here - it begins.
+## `a` and `b` are {label, entity_id, entity, party, is_wild, policy}.
+static func open(a: Dictionary, b: Dictionary, rng: RandomStream, id: int,
+		where: Vector3, round_no: int) -> BattleEngine:
+	var battle := BattleEngine.new()
+	battle.stream = rng
+	battle.battle_id = id
+	battle.position = where
+	battle.round_index = round_no
+	battle._verbose = Cfg.log_battle_turns
+	battle._begin(a, b)
+	return battle
 
 
-func _run(a: Dictionary, b: Dictionary, rng: RandomStream, id: int) -> Dictionary:
-	stream = rng
-	battle_id = id
-	_verbose = Cfg.log_battle_turns
-	sides = [_make_side(a), _make_side(b)]
-
-	if not sides[0].has_usable() or not sides[1].has_usable():
-		winner = 0 if sides[0].has_usable() else 1
-		if not sides[0].has_usable() and not sides[1].has_usable():
-			winner = -1
-		return _result("no usable Pokemon")
+func _begin(a: Dictionary, b: Dictionary) -> void:
+	sides = [_make_side(a, true), _make_side(b, true)]
+	_turn_clock = Cfg.battle_turn_seconds
 
 	Chronicle.write(Chronicle.BATTLE, "start",
-		"Battle #%d: %s (%s) vs %s (%s)." % [
+		"Battle #%d opens: %s (%s) vs %s (%s)." % [
 			battle_id, sides[0].label, _party_brief(sides[0]),
 			sides[1].label, _party_brief(sides[1])],
 		{
-			"battle": battle_id,
+			"battle": battle_id, "round": round_index,
+			"position": [snappedf(position.x, 0.1), snappedf(position.z, 0.1)],
 			"a": {"id": sides[0].entity_id, "party": _party_summary(sides[0])},
 			"b": {"id": sides[1].entity_id, "party": _party_summary(sides[1])},
 		},
 		[sides[0].entity_id, sides[1].entity_id])
 
+	_resolve_targets()
 	_on_send_out(0)
 	_on_send_out(1)
+	_refresh_defeated()
 
-	while turn < Cfg.battle_max_turns:
-		turn += 1
-		if not sides[0].has_usable() or not sides[1].has_usable():
-			break
+
+## An interjector joins. Returns false if the fight is over, they are already in
+## it, or they have nothing to send out.
+func join(cfg: Dictionary) -> bool:
+	if finished:
+		return false
+	var entity_id: int = int(cfg.get("entity_id", -1))
+	for c in sides:
+		if c.entity_id == entity_id:
+			return false
+	var joiner: Combatant = _make_side(cfg, false)
+	if not joiner.has_usable():
+		return false
+	joiner.joined_turn = turn
+	sides.append(joiner)
+	var index: int = sides.size() - 1
+
+	Chronicle.write(Chronicle.BATTLE, "interject",
+		"%s interjects in battle #%d on turn %d - now %d in the fight (%s)." % [
+			joiner.label, battle_id, turn, sides.size(), _participant_brief()],
+		{
+			"battle": battle_id, "joiner": entity_id, "turn": turn,
+			"participants": participant_ids(),
+			"party": _party_summary(joiner),
+		}, participant_ids())
+
+	_resolve_targets()
+	_on_send_out(index)
+	_refresh_defeated()
+	_check_end()
+	return true
+
+
+## Advance the fight by `delta` seconds of simulation time. Returns true on the
+## step that ends it.
+func advance(delta: float) -> bool:
+	if finished:
+		return false
+	_turn_clock -= delta
+	var guard: int = 0
+	while _turn_clock <= 0.0 and not finished and guard < 8:
+		guard += 1
+		_turn_clock += Cfg.battle_turn_seconds
 		_run_turn()
-		if not sides[0].has_usable() or not sides[1].has_usable():
-			break
-
-	if not sides[0].has_usable() and not sides[1].has_usable():
-		winner = -1
-	elif not sides[1].has_usable():
-		winner = 0
-	elif not sides[0].has_usable():
-		winner = 1
-	else:
-		# Timeout: whoever kept more of their party intact takes it.
-		var fa: float = sides[0].total_hp_fraction()
-		var fb: float = sides[1].total_hp_fraction()
-		if absf(fa - fb) < 0.001:
-			winner = -1
-		else:
-			winner = 0 if fa > fb else 1
-		return _result("turn limit")
-	return _result("knockout")
+		if turn >= Cfg.battle_max_turns:
+			_finish("turn limit")
+			return true
+	return finished
 
 
-func _make_side(cfg: Dictionary) -> Combatant:
+## Force the fight to end now - used when a round closes with battles running.
+func force_resolve(reason: String) -> void:
+	if not finished:
+		_finish(reason)
+
+
+func participant_ids() -> Array:
+	var out: Array = []
+	for c in sides:
+		out.append(c.entity_id)
+	return out
+
+
+func active_participants() -> int:
+	var n: int = 0
+	for c in sides:
+		if not c.defeated:
+			n += 1
+	return n
+
+
+func _participant_brief() -> String:
+	var parts: PackedStringArray = []
+	for c in sides:
+		parts.append("%s%s" % [c.label, "" if c.is_original else "*"])
+	return ", ".join(parts)
+
+
+## What an agent learns by actually being here. Concrete, unlike hearsay.
+func observed_state(viewer_id: int) -> Dictionary:
+	var rows: Array = []
+	for c in sides:
+		var mon: PokemonInstance = c.mon()
+		rows.append({
+			"id": c.entity_id, "label": c.label, "original": c.is_original,
+			"defeated": c.defeated, "is_wild": c.is_wild,
+			"alive": c.alive().size(), "party": c.party.size(),
+			"hp": snappedf(c.total_hp_fraction(), 0.01),
+			"active": mon.species_id if mon != null else "",
+			"active_level": mon.level if mon != null else 0,
+			"damage_dealt": c.damage_dealt, "kos": c.kos_dealt,
+		})
+	return {
+		"battle": battle_id, "turn": turn, "weather": weather,
+		"participants": rows, "viewer": viewer_id,
+		"position": position,
+	}
+
+
+## What can be guessed from outside: how many bodies, and roughly how loud it
+## is. Everything else has to be joined - or taken on somebody's word.
+func public_impression() -> Dictionary:
+	return {
+		"battle": battle_id, "turn": turn,
+		"participants": sides.size(),
+		"still_standing": active_participants(),
+		"position": position,
+		"ids": participant_ids(),
+	}
+
+
+func index_of_entity(entity_id: int) -> int:
+	for i in sides.size():
+		if sides[i].entity_id == entity_id:
+			return i
+	return -1
+
+
+func has_participant(entity_id: int) -> bool:
+	return index_of_entity(entity_id) >= 0
+
+
+func _make_side(cfg: Dictionary, original: bool) -> Combatant:
 	var s := Combatant.new()
 	s.label = String(cfg.get("label", "?"))
 	s.entity_id = int(cfg.get("entity_id", -1))
 	s.is_wild = bool(cfg.get("is_wild", false))
 	s.party = cfg.get("party", [])
 	s.policy = cfg.get("policy", {})
+	s.entity = cfg.get("entity")
+	s.is_original = original
 	s.active = 0
 	for i in s.party.size():
 		if not s.party[i].is_fainted():
@@ -186,8 +328,93 @@ func _reset_volatiles(s: Combatant) -> void:
 
 
 # ------------------------------------------------------------------ helpers
+## Who participant `i` is swinging at. With only two in the fight this is
+## forced; with more, it is a choice, and it is the choice that makes
+## interjection interesting.
 func _foe(i: int) -> int:
-	return 1 - i
+	if i < _targets.size():
+		var t: int = _targets[i]
+		if _is_valid_target(i, t):
+			return t
+	var picked: int = _pick_target(i)
+	while _targets.size() <= i:
+		_targets.append(-1)
+	_targets[i] = picked
+	return picked
+
+
+func _is_valid_target(attacker: int, t: int) -> bool:
+	if t < 0 or t >= sides.size() or t == attacker:
+		return false
+	return not sides[t].defeated and sides[t].mon() != null
+
+
+## Target choice. The basal rule is "hit whoever is hitting me, else whoever is
+## closest to going down" - a finisher's instinct, because the spoils go to
+## whoever lands the last knockout. `focus_threat` in the policy pulls it the
+## other way, toward the biggest danger on the field.
+func _pick_target(attacker: int) -> int:
+	var me: Combatant = sides[attacker]
+	var candidates: Array = []
+	for t in sides.size():
+		if _is_valid_target(attacker, t):
+			candidates.append(t)
+	if candidates.is_empty():
+		return -1
+	if candidates.size() == 1:
+		return candidates[0]
+
+	var focus_threat: float = float(me.policy.get("focus_threat", 0.4))
+	var loyalty: float = float(me.policy.get("battle_loyalty", 0.0))
+	var protect_id: int = int(me.policy.get("protect_entity", -1))
+	var best: int = candidates[0]
+	var best_score: float = -1e12
+	for t in candidates:
+		var other: Combatant = sides[t]
+		var mon: PokemonInstance = other.mon()
+		var score: float = 0.0
+		# Nearly-finished opponents are worth the most: the kill takes the prize.
+		score += 60.0 * (1.0 - other.total_hp_fraction())
+		score += 40.0 * (1.0 - (mon.hp_fraction() if mon != null else 1.0))
+		# ... unless this participant would rather remove the biggest threat.
+		score += focus_threat * 55.0 * clampf(other.threat_rating() / maxf(1.0, me.threat_rating()), 0.0, 2.0)
+		if other.last_attacker == attacker:
+			score += 10.0
+		if me.last_attacker == t:
+			score += 30.0  # answer whoever is hitting us
+		if other.entity_id == protect_id:
+			score -= 200.0 * loyalty  # do not shoot the one we came to help
+		if other.is_original and not me.is_original:
+			score += 8.0
+		score += stream.randf_range(-6.0, 6.0)
+		if score > best_score:
+			best_score = score
+			best = t
+	return best
+
+
+func _resolve_targets() -> void:
+	_targets.resize(sides.size())
+	for i in sides.size():
+		_targets[i] = -1
+	for i in sides.size():
+		if sides[i].defeated or sides[i].mon() == null:
+			continue
+		_targets[i] = _pick_target(i)
+
+
+func _living_indices() -> Array:
+	var out: Array = []
+	for i in sides.size():
+		if not sides[i].defeated and sides[i].mon() != null:
+			out.append(i)
+	return out
+
+
+func _refresh_defeated() -> void:
+	for c in sides:
+		if not c.defeated and not c.has_usable():
+			c.defeated = true
 
 
 func _party_brief(s: Combatant) -> String:
@@ -212,8 +439,7 @@ func _say(text: String, kind: String = "turn", data: Dictionary = {}, cat: Strin
 	var payload: Dictionary = data.duplicate()
 	payload["battle"] = battle_id
 	payload["turn"] = turn
-	Chronicle.write(category, kind, text, payload,
-		[sides[0].entity_id, sides[1].entity_id])
+	Chronicle.write(category, kind, text, payload, participant_ids())
 
 
 func _stage_mult(stage: int) -> float:
@@ -363,60 +589,92 @@ func _set_weather(kind: String, turns: int, source: String) -> void:
 
 # --------------------------------------------------------------------- turn
 func _run_turn() -> void:
-	for s in sides:
-		s.acted_this_turn = false
-		s.vol["moved"] = false
-		s.vol["took_damage_this_turn"] = false
-		s.vol["protect"] = false
+	turn += 1
+	for c in sides:
+		c.acted_this_turn = false
+		c.vol["moved"] = false
+		c.vol["took_damage_this_turn"] = false
+		c.vol["protect"] = false
 
-	var actions: Array = [_choose_action(0), _choose_action(1)]
+	_resolve_targets()
+
+	var actions: Dictionary = {}
+	for i in _living_indices():
+		actions[i] = _choose_action(i)
 
 	# Switches resolve before any move.
-	for i in 2:
-		if String(actions[i].get("kind", "move")) == "switch":
-			_do_switch(i, int(actions[i]["index"]), false)
+	for i in actions.keys():
+		if String((actions[i] as Dictionary).get("kind", "move")) == "switch":
+			_do_switch(i, int((actions[i] as Dictionary)["index"]), false)
 			actions[i] = {"kind": "none"}
 
-	var order: Array = _order_of_action(actions)
-	for i in order:
-		if not sides[0].has_usable() or not sides[1].has_usable():
+	for i in _order_of_action(actions):
+		if finished:
 			break
-		if String(actions[i].get("kind", "none")) != "move":
+		if not actions.has(i):
 			continue
-		var p: PokemonInstance = sides[i].mon()
+		if String((actions[i] as Dictionary).get("kind", "none")) != "move":
+			continue
+		var c: Combatant = sides[i]
+		if c.defeated:
+			continue
+		var p: PokemonInstance = c.mon()
 		if p == null or p.is_fainted():
 			continue
-		_take_turn(i, String(actions[i]["move"]))
-		sides[i].acted_this_turn = true
-		sides[i].vol["moved"] = true
+		_take_turn(i, String((actions[i] as Dictionary)["move"]))
+		c.acted_this_turn = true
+		c.vol["moved"] = true
 
 	_end_of_turn()
+	_refresh_defeated()
+	for c in sides:
+		c.vol["first_turn"] = false
+	_check_end()
 
-	for i in 2:
-		sides[i].vol["first_turn"] = false
 
-
-func _order_of_action(actions: Array) -> Array:
-	var pri: Array = [0, 0]
-	for i in 2:
-		if String(actions[i].get("kind", "none")) == "move":
-			var m: Dictionary = Dex.get_move(String(actions[i]["move"]))
-			pri[i] = int(m.get("priority", 0))
+## Speed order across everyone in the fight, priority first.
+func _order_of_action(actions: Dictionary) -> Array:
+	var rows: Array = []
+	for i in actions.keys():
+		var entry: Dictionary = actions[i]
+		var pri: int = 0
+		if String(entry.get("kind", "none")) == "move":
+			var m: Dictionary = Dex.get_move(String(entry["move"]))
+			pri = int(m.get("priority", 0))
 			var p: PokemonInstance = sides[i].mon()
 			if p != null and p.ability_id == "PRANKSTER" and String(m.get("category", "")) == "Status":
-				pri[i] += 1
-			# Quick Claw is rolled once per turn, before order is decided.
+				pri += 1
 			if p != null and p.held_item == "QUICKCLAW" and stream.chance(0.2):
-				pri[i] += 1
+				pri += 1
 				_say("%s's Quick Claw let it move first." % p.short(), "quick_claw",
 					{"side": i}, Chronicle.STATUS)
-	if pri[0] != pri[1]:
-		return [0, 1] if pri[0] > pri[1] else [1, 0]
-	var sa: int = _live_stat(0, "spe")
-	var sb: int = _live_stat(1, "spe")
-	if sa == sb:
-		return [0, 1] if stream.chance(0.5) else [1, 0]
-	return [0, 1] if sa > sb else [1, 0]
+		rows.append({"i": i, "pri": pri, "spe": _live_stat(i, "spe"),
+			"tie": stream.next_u32()})
+	rows.sort_custom(func(a, b):
+		if int(a["pri"]) != int(b["pri"]):
+			return int(a["pri"]) > int(b["pri"])
+		if int(a["spe"]) != int(b["spe"]):
+			return int(a["spe"]) > int(b["spe"])
+		return int(a["tie"]) < int(b["tie"]))
+	var out: Array = []
+	for r in rows:
+		out.append(int(r["i"]))
+	return out
+
+
+## The fight is over when one of the two who started it can no longer battle.
+## Interjectors dropping out does not end anything.
+func _check_end() -> void:
+	if finished:
+		return
+	for i in sides.size():
+		var c: Combatant = sides[i]
+		if c.is_original and c.defeated:
+			loser_index = i
+			_finish("knockout")
+			return
+	if _living_indices().size() <= 1:
+		_finish("last one standing")
 
 
 # ------------------------------------------------------------- action choice
@@ -1202,6 +1460,10 @@ func _deal_damage(i: int, f: int, amount: int, descriptor: String, eff: float, b
 
 	var dealt: int = target.take_damage(amount)
 	sides[f].vol["took_damage_this_turn"] = true
+	sides[f].damage_taken += dealt
+	sides[f].last_attacker = i
+	if i >= 0 and i < sides.size():
+		sides[i].damage_dealt += dealt
 	var eff_word: String = ""
 	if eff > 1.5:
 		eff_word = " It is super effective!"
@@ -1604,7 +1866,7 @@ func _end_of_turn() -> void:
 	# Weather residual.
 	if weather != "":
 		weather_turns -= 1
-		for i in 2:
+		for i in _living_indices():
 			var p: PokemonInstance = sides[i].mon()
 			if p == null or p.is_fainted():
 				continue
@@ -1630,7 +1892,7 @@ func _end_of_turn() -> void:
 			_say("The %s subsided." % weather, "weather_end", {}, Chronicle.STATUS)
 			weather = ""
 
-	for i in 2:
+	for i in _living_indices():
 		var s: Combatant = sides[i]
 		var p: PokemonInstance = s.mon()
 		if p == null or p.is_fainted():
@@ -1735,28 +1997,44 @@ func _handle_faint(fainted_side: int, victor_side: int) -> void:
 	p.status = ""
 	p.status_counter = 0
 	Chronicle.write(Chronicle.FAINT, "faint",
-		"%s's %s fainted." % [s.label, Dex.species_name(p.species_id)],
+		"%s's %s fainted (battle #%d, turn %d)." % [
+			s.label, Dex.species_name(p.species_id), battle_id, turn],
 		{"battle": battle_id, "turn": turn, "uid": p.uid, "side": fainted_side,
-			"species": p.species_id, "level": p.level},
-		[sides[0].entity_id, sides[1].entity_id])
+			"species": p.species_id, "level": p.level,
+			"felled_by": sides[victor_side].entity_id if victor_side >= 0
+				and victor_side < sides.size() else -1},
+		participant_ids())
 	transcript.append("%s fainted." % p.short())
 
-	_award_experience(victor_side, p)
-
-	var winner_mon: PokemonInstance = sides[victor_side].mon()
-	if winner_mon != null and not winner_mon.is_fainted():
-		winner_mon.kos_dealt += 1
+	if victor_side >= 0 and victor_side < sides.size():
+		_award_experience(victor_side, fainted_side, p)
+		sides[victor_side].kos_dealt += 1
+		var winner_mon: PokemonInstance = sides[victor_side].mon()
+		if winner_mon != null and not winner_mon.is_fainted():
+			winner_mon.kos_dealt += 1
 
 	if s.has_usable():
 		var repl: int = _best_replacement(fainted_side)
 		if repl >= 0:
 			_do_switch(fainted_side, repl, true)
+	else:
+		s.defeated = true
+		# Whoever removed this participant is on the hook for the spoils if the
+		# participant was one of the two who opened the fight.
+		if victor_side >= 0 and victor_side < sides.size():
+			last_ko_by = sides[victor_side].entity_id
+		Chronicle.write(Chronicle.BATTLE, "downed",
+			"%s can no longer battle (battle #%d)." % [s.label, battle_id],
+			{"battle": battle_id, "entity": s.entity_id,
+				"original": s.is_original, "by": last_ko_by}, participant_ids())
+		if s.is_original:
+			loser_index = fainted_side
 
 
-func _award_experience(victor_side: int, fainted: PokemonInstance) -> void:
+func _award_experience(victor_side: int, fainted_side: int, fainted: PokemonInstance) -> void:
 	var s: Combatant = sides[victor_side]
 	var base_exp: int = int(Dex.get_species(fainted.species_id).get("base_exp", 60))
-	var bonus: float = 1.0 if sides[_foe(victor_side)].is_wild else Cfg.trainer_exp_bonus
+	var bonus: float = 1.0 if sides[fainted_side].is_wild else Cfg.trainer_exp_bonus
 	var participants: Array = []
 	for p in s.party:
 		if s.participants.has(p.uid) and not p.is_fainted():
@@ -1796,34 +2074,105 @@ func _award_experience(victor_side: int, fainted: PokemonInstance) -> void:
 
 
 # --------------------------------------------------------------------- result
-func _result(reason: String) -> Dictionary:
+## Close the fight and work out who gets what.
+##
+## The loser is the original who went down. The victor is whoever landed the
+## final knockout on them - which may be the other original, or may be an
+## interjector who arrived late and took the kill. That is deliberate: it makes
+## waiting at the edge of someone else's fight a real strategy, and it is the
+## single richest thing the network has to learn about.
+func _finish(reason: String) -> Dictionary:
+	if finished:
+		return result_cache
 	finished = true
-	for i in 2:
-		for p in sides[i].party:
-			if winner == i:
+	_refresh_defeated()
+
+	if loser_index < 0:
+		# Timed out or everyone but one dropped: the original in worse shape loses.
+		var worst: int = -1
+		var worst_frac: float = 1e9
+		for i in sides.size():
+			if not sides[i].is_original:
+				continue
+			var frac: float = sides[i].total_hp_fraction()
+			if sides[i].defeated:
+				frac = -1.0
+			if frac < worst_frac:
+				worst_frac = frac
+				worst = i
+		loser_index = worst
+
+	var loser_id: int = sides[loser_index].entity_id if loser_index >= 0 else -1
+	var victor_id: int = last_ko_by
+	if victor_id == loser_id or victor_id < 0:
+		# Nobody claimed the kill (a timeout, or a self-destruct): the healthiest
+		# other original takes it.
+		victor_id = -1
+		var best_frac: float = -1.0
+		for i in sides.size():
+			if i == loser_index or sides[i].defeated:
+				continue
+			var frac2: float = sides[i].total_hp_fraction()
+			if sides[i].is_original:
+				frac2 += 0.5
+			if frac2 > best_frac:
+				best_frac = frac2
+				victor_id = sides[i].entity_id
+	winner = index_of_entity(victor_id)
+
+	for c in sides:
+		for p in c.party:
+			if c.entity_id == victor_id:
 				p.battles_won += 1
-			elif winner >= 0:
+			elif c.entity_id == loser_id:
 				p.battles_lost += 1
-	var res: Dictionary = {
+
+	var rows: Array = []
+	for c in sides:
+		rows.append({
+			"id": c.entity_id, "label": c.label, "original": c.is_original,
+			"joined_turn": c.joined_turn, "defeated": c.defeated,
+			"is_wild": c.is_wild, "survivors": c.alive().size(),
+			"damage_dealt": c.damage_dealt, "damage_taken": c.damage_taken,
+			"kos": c.kos_dealt, "party": _party_summary(c),
+		})
+
+	result_cache = {
 		"battle": battle_id,
-		"winner": winner,
+		"round": round_index,
 		"reason": reason,
 		"turns": turn,
 		"weather": weather,
+		"loser": loser_id,
+		"victor": victor_id,
+		"last_ko_by": last_ko_by,
+		"participants": rows,
+		"participant_ids": participant_ids(),
+		"interjectors": sides.size() - 2,
 		"transcript": transcript,
 		"exp": exp_awarded,
 		"growth": growth_reports,
-		"a": {"id": sides[0].entity_id, "label": sides[0].label,
-			"survivors": sides[0].alive().size(), "party": _party_summary(sides[0])},
-		"b": {"id": sides[1].entity_id, "label": sides[1].label,
-			"survivors": sides[1].alive().size(), "party": _party_summary(sides[1])},
+		"help_calls": help_calls,
 	}
-	var verdict: String = "draw"
-	if winner == 0:
-		verdict = "%s defeated %s" % [sides[0].label, sides[1].label]
-	elif winner == 1:
-		verdict = "%s defeated %s" % [sides[1].label, sides[0].label]
+
+	var victor_label: String = "nobody"
+	var vi: int = index_of_entity(victor_id)
+	if vi >= 0:
+		victor_label = sides[vi].label
+	var loser_label: String = "nobody"
+	if loser_index >= 0:
+		loser_label = sides[loser_index].label
+	var stolen_note: String = ""
+	if vi >= 0 and not sides[vi].is_original:
+		stolen_note = " - the kill was taken by an interjector"
+
 	Chronicle.write(Chronicle.BATTLE, "end",
-		"Battle #%d ended after %d turns: %s (%s)." % [battle_id, turn, verdict, reason],
-		res, [sides[0].entity_id, sides[1].entity_id])
-	return res
+		"Battle #%d ended after %d turns: %s put down %s%s (%d in the fight, %s)." % [
+			battle_id, turn, victor_label, loser_label, stolen_note,
+			sides.size(), reason],
+		result_cache, participant_ids())
+	return result_cache
+
+
+func result() -> Dictionary:
+	return result_cache

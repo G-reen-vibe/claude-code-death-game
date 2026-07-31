@@ -41,6 +41,11 @@ level 18–32 and a purse of 900, drawn from Pokémon Essentials' species table.
 **Pokémon do not heal during a round.** Damage, status and spent PP all persist until the
 round boundary. That single rule is what gives the economy teeth.
 
+**Losing your last Pokémon is not the end.** You are *downed*: still on the map, still
+able to talk and walk, with until the end of the round to buy a Pokémon at the well or
+persuade somebody to hand you one. Only trainers still empty when the bell goes are
+eliminated. A typical game sees ten recoveries.
+
 ---
 
 ## 2. The six-slot party, and giving Pokémon up
@@ -58,7 +63,49 @@ There are two ways to let a Pokémon go:
 
 ---
 
-## 3. The Wishing Well
+## 3. Battles happen in the world, and anyone can join
+
+A battle is not an instant result. When two entities engage, a fight **opens** at that
+spot and then takes a turn every `Cfg.battle_turn_seconds` (0.55 s) while everyone
+watches it happen. It is a thing in the world with a position, a duration and a crowd.
+
+**Any entity within `interject_range` may interject.** Joining makes you a third, fourth
+or fifth participant, free to attack whichever target you like — `BattleEngine._pick_target()`
+scores every opponent per turn, and the basal instinct is to finish whoever is closest to
+going down, pulled the other way by the `focus_threat` gene.
+
+**The fight ends when one of the two *originals* can no longer battle** — interjectors
+dropping out changes nothing. And the spoils go to **whoever landed the final knockout**,
+not to whoever started it. That one rule is the whole design: waiting at the edge of
+someone else's fight and taking the kill is a real, learnable strategy, and it is why
+`opportunism` is a gene.
+
+**What you know about a fight depends on whether you are in it.** From outside you get an
+impression — how many bodies, roughly how far along. The concrete state (who is at what
+HP, who is nearly finished) only exists once you join, at which point
+`GameDirector._record_observation()` writes it into your beliefs as first-hand fact.
+Everything else is hearsay, and hearsay can be manufactured.
+
+### Intents: help, promises, and hand-overs
+
+Three things an agent can say, each of which can be false:
+
+* **Call for help** (`CALL_HELP`, legal only from inside a fight). The request is real;
+  the description attached to it need not be. An agent that has learned to bait rivals
+  will shout that it is *winning* — "come and take the kill" — when it is being beaten.
+  Mid-battle the only legal action is shouting, on a five-second cooldown, so a call
+  costs a turn of silence.
+* **Pledge** (`PLEDGE`). "Come to me and I will give you a Pokémon." Sincere or not; a
+  pledge is stored in the listener's belief store with provenance, so a broken one is a
+  catchable lie.
+* **Hand over** (`GIVE_MON`). Actually transferring a Pokémon. The only route back for a
+  downed trainer other than the well, and the only thing that makes a pledge worth
+  anything. `solidarity` drives it, and attachment weighs 65% less when the recipient is
+  about to be eliminated.
+
+---
+
+## 4. The Wishing Well
 
 A gold-rimmed marble basin at the centre of the arena, with a crystal column above it
 visible from anywhere, standing on a levelled plaza ringed by a stepped glacis. It is
@@ -73,6 +120,11 @@ open.
 its six computed stats, so species, level, IVs, EVs and nature are all folded into the
 price. A raised Pokémon is worth real money; a fodder pick is worth little. Sacrificing
 one you originally owned pays a 15% loyalty bonus. You may never sacrifice your last.
+
+**Buy a Pokémon.** For `Cfg.pokemon_price_per_bst` × BST (floor 700), the well will hand
+over a Pokémon scaled to what the purse can reach. This is the primary way a downed
+trainer gets back into the game, and the reason money is worth having at all when you
+have nothing left to sacrifice.
 
 **Purchase.** 26 items, in two kinds:
 
@@ -275,14 +327,21 @@ perception ──▶ feature vector (83 floats)
                                    softmax sample ──▶ (action, target)
 ```
 
-**Eleven actions:** approach, withdraw, wander, share, deceive, attack, regroup,
-seek-well, sacrifice, purchase, gift.
+**Fifteen actions:** approach, withdraw, wander, share, deceive, attack, regroup,
+seek-well, sacrifice, purchase, gift, **interject, call-help, pledge, give-Pokémon**.
 
-**25 genes** drive the hand-written policy: aggression, caution, sociability, honesty,
+**30 genes** drive the hand-written policy: aggression, caution, sociability, honesty,
 credulity, greed, curiosity, vengefulness, herd affinity, risk tolerance, patience, prey
 bias, apex bias, flee threshold, share rate, deceit rate, status preference, switch
-readiness, trust decay, grudge weight, **avarice, thrift, attachment, generosity,
-materialism**.
+readiness, trust decay, grudge weight, avarice, thrift, attachment, generosity,
+materialism, **opportunism, solidarity, pledge-rate, focus-threat, self-preservation**.
+
+Interjection gets the heaviest feature support of anything in the vector: whether a fight
+is visible, how far away it is, how many are in it, **how close it is to producing a
+corpse**, whether anyone in it has called for help, whether anyone in it is owed a grudge,
+and what the prize looks like. `INTERJECT` becomes legal as soon as a fight is *visible*
+rather than only once you are on top of it — choosing to interject is choosing to walk
+over there, and the walk is most of the decision.
 
 The output layer is initialised near zero (`Cfg.nn_output_init = 0.02`), so a fresh
 agent's logits *are* the basal scores. The policy head then learns by REINFORCE through a
@@ -328,10 +387,24 @@ the corner seam artefact.
 * The `WorldEnvironment` supplies ACES tonemapping, SSAO, bloom, height fog and a
   tilt-shift depth of field whose focal band tracks the camera's zoom.
 
-**All sprites are generated procedurally at runtime** (`SpriteFactory.gd`) — 100
-distinguishable pixel-art trainers from six head archetypes with seeded palettes, and
-rampagers as mirrored creature masses coloured from the species' own `Color` field with
-spines and horns scaling to BST. Nothing is loaded from disk.
+**Pokémon use their own artwork.** `tools/bake_data.py` pulls the front-facing sprites
+from the [PokéAPI sprites repository](https://github.com/PokeAPI/sprites) — all 898, under
+two megabytes, committed so the game never needs the network. Rampagers are drawn from it
+and sized by BST, and every trainer's **party walks behind them as followers**
+(`FollowerTrail.gd`), strung along a remembered path so they file after their trainer
+rather than stacking up, dimming when they faint. `SpeciesSprites.gd` caches textures
+across every consumer, so six hundred follower billboards cost only as many textures as
+there are distinct species on the field.
+
+**Trainers are still procedural** (`SpriteFactory.gd`) — 100 distinguishable pixel-art
+figures from six head archetypes with seeded palettes — and any species whose sprite is
+missing falls back to the procedural creature generator, so a partial download degrades
+into stand-in art rather than a crash.
+
+**Rampagers move at a speed derived from their true Speed stat**
+(`Cfg.wild_speed_base + Cfg.wild_speed_per_stat × Speed`), so a Ninjask genuinely runs a
+party down and a Snorlax can genuinely be outpaced — and knowing which is which is
+information worth trading.
 
 Movement is direct steering with a step-height limit and **wall sliding**: a blocked agent
 tries ±60° before giving up, instead of pressing into the obstacle forever.
@@ -423,6 +496,10 @@ Stated plainly rather than buried:
 * Roughly **45 abilities** are implemented; the rest are inert rather than wrong.
 * **Choice items do not lock the holder into one move** — they give the damage bonus
   without the drawback, because the battle AI has no move-lock concept.
+* Interjection is free-for-all: there are no formal teams, so "allies" exist only as
+  targeting preferences (`battle_loyalty` keeps you off someone you came to help) and
+  reputations, not as an enforced side.
+* A trainer in a fight is frozen in place for its duration and can only call for help.
 * Movement is steering with wall-sliding, not pathfinding. It reliably gets agents up the
   well's glacis from any direction, but it is not A*.
 * Battles resolve instantly rather than playing out on screen; billboards flash and the

@@ -48,9 +48,9 @@ func setup(agent_id: int, pokemon: PokemonInstance, voxel_world: VoxelWorld,
 
 	billboard = Billboard.new()
 	billboard.name = "Billboard"
-	var scale: float = clampf(float(mon.bst()) / 720.0, 0.4, 1.0)
-	var size: float = lerpf(2.0, 3.6, scale)
-	billboard.setup(SpriteFactory.rampager_texture(mon.species_id, agent_id * 40503 + 7),
+	# The species' own artwork, sized by how much of a problem it is.
+	var size: float = SpeciesSprites.display_scale(mon.species_id, 2.1, 1.7)
+	billboard.setup(SpeciesSprites.texture_or_fallback(mon.species_id, agent_id * 40503 + 7),
 		size, size)
 	billboard.set_outline(Color(0.45, 0.05, 0.06), 1.4)
 	billboard.set_tint(Color(1.08, 0.92, 0.90))
@@ -63,6 +63,17 @@ func setup(agent_id: int, pokemon: PokemonInstance, voxel_world: VoxelWorld,
 func set_initial_target(node: Node3D) -> void:
 	_target = node
 	_target_id = int(node.id) if node != null and "id" in node else -1
+
+
+## A rampager moves at a speed derived from its actual Speed stat, so a
+## Ninjask genuinely runs a party down and a Snorlax genuinely can be outpaced.
+## Knowing which is which - and that it is knowable at all - is information
+## worth trading.
+func overworld_speed() -> float:
+	if mon == null:
+		return Cfg.wild_move_speed
+	return clampf(Cfg.wild_speed_base + Cfg.wild_speed_per_stat * float(mon.base_stat("spe")),
+		2.2, 16.0)
 
 
 func mark_plague(previous_owner: int) -> void:
@@ -143,7 +154,7 @@ func advance(delta: float) -> void:
 
 	if dir.length_squared() > 0.0001:
 		dir = dir.normalized()
-		var speed: float = Cfg.wild_move_speed
+		var speed: float = overworld_speed()
 		if world.is_water_at(global_position.x, global_position.z):
 			speed *= 0.6
 		var next: Vector3 = _try_step(global_position, dir, speed, delta)
@@ -256,6 +267,8 @@ func record() -> Dictionary:
 		"former_owner": former_owner,
 		"battles": battles,
 		"kills": kills,
+		"speed_stat": mon.base_stat("spe") if mon != null else 0,
+		"overworld_speed": snappedf(overworld_speed(), 0.01),
 	}
 
 

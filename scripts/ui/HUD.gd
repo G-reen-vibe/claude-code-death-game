@@ -138,11 +138,18 @@ func _refresh_top() -> void:
 	var purse: int = 0
 	for t in director.alive_trainers():
 		purse += t.money
-	stats_label.text = "trainers %d/%d   rampagers %d   battles %d   purse %d   champion %.0f (g%d)   events %d" % [
+	var downed: int = 0
+	for t in director.alive_trainers():
+		if t.downed:
+			downed += 1
+	stats_label.text = "trainers %d/%d%s   rampagers %d   fights %d live / %d   interject %d (%d stolen)   purse %d   champ %.0f   events %d" % [
 		director.alive_trainers().size(), Cfg.trainer_count,
-		director.alive_wilds().size(), director.battles_run, purse,
+		"  [%d DOWNED]" % downed if downed > 0 else "",
+		director.alive_wilds().size(), director.active_battles.size(),
+		director.battles_run, director.interjections_total,
+		director.kills_stolen_total, purse,
 		Lineage.champion_fitness if Lineage.champion_fitness > -1e11 else 0.0,
-		Lineage.champion_generation, Chronicle.total_written]
+		Chronicle.total_written]
 	speed_label.text = "x%.2f" % Cfg.time_scale
 	pause_button.text = "Resume" if _paused else "Pause"
 
@@ -204,9 +211,14 @@ func _refresh_roster() -> void:
 		var t: TrainerAgent = e["agent"]
 		var label: String = ""
 		if t.alive:
-			label = "%-13s %d/%d  pw %5d  $%-5d W%d/L%d" % [
+			var tag: String = ""
+			if t.downed:
+				tag = " DOWN!"
+			elif t.in_battle:
+				tag = " FIGHT"
+			label = "%-13s %d/%d pw %5d $%-5d W%d/L%d%s" % [
 				t.display_name, t.party.size(), Cfg.party_slots,
-				int(t.party_power()), t.money, t.wins, t.losses]
+				int(t.party_power()), t.money, t.wins, t.losses, tag]
 		else:
 			label = "%-14s  OUT (r%d)  W%d/L%d" % [t.display_name,
 				t.eliminated_at_round, t.wins, t.losses]
@@ -214,6 +226,8 @@ func _refresh_roster() -> void:
 		roster_list.set_item_metadata(idx, t.id)
 		if not t.alive:
 			roster_list.set_item_custom_fg_color(idx, Color(0.45, 0.42, 0.46))
+		elif t.downed:
+			roster_list.set_item_custom_fg_color(idx, Color(1.0, 0.35, 0.38))
 		elif t.in_battle:
 			roster_list.set_item_custom_fg_color(idx, Color(1.0, 0.62, 0.34))
 		if t.id == _selected_id:
@@ -280,6 +294,8 @@ func _describe_trainer(t: TrainerAgent) -> String:
 	var status: String = "ALIVE" if t.alive else "ELIMINATED round %d" % t.eliminated_at_round
 	if t.in_battle:
 		status = "IN BATTLE"
+	if t.downed:
+		status = "DOWNED - must find a Pokemon before round %d ends" % director.round_index
 	lines.append("[b]%s[/b]  [color=#9aa0ab]agent %d[/color]  -  %s" % [
 		t.display_name, t.id, status])
 	lines.append("record  [color=#c8cdd6]%d battles, %d won, %d lost, %d stolen, %d rampagers felled[/color]"
@@ -288,6 +304,12 @@ func _describe_trainer(t: TrainerAgent) -> String:
 		% [t.lies_told, t.truths_told, t.lies_detected, t.messages_received])
 	lines.append("purse   [color=#fad25c]%d money[/color]  (earned %d, spent %d, gifted %d, received %d)"
 		% [t.money, t.money_earned, t.money_spent, t.money_given, t.money_received])
+	lines.append("combat  %d interjections, %d kills stolen, %d help calls made / %d heard, %d recoveries"
+		% [t.interjections, t.kills_stolen, t.help_calls_made, t.help_calls_heard,
+			t.recoveries])
+	lines.append("promise %d pledges made, %d kept, %d received"
+		% [t.pledges_made.size() + t.pledges_kept, t.pledges_kept,
+			t.pledges_received.size()])
 	lines.append("well    %d visits, %d sacrifices, %d purchases, %d items used, %d released, %d prizes declined"
 		% [t.well_visits, t.sacrifices, t.purchases, t.items_used, t.releases,
 			t.recruits_declined])
@@ -573,6 +595,16 @@ func show_report(report: Dictionary) -> void:
 		str(econ.get("money_earned", 0)), str(econ.get("money_spent", 0)),
 		str(econ.get("money_gifted", 0)), str(econ.get("money_held_at_end", 0)),
 		str(econ.get("pokemon_released", 0)), str(econ.get("prizes_declined", 0))])
+
+	var combat: Dictionary = report.get("combat", {})
+	if not combat.is_empty():
+		lines.append("\n[b]THE FIGHTING[/b]  %s battles, %s interjections, %s kills stolen by latecomers" % [
+			str(combat.get("battles", 0)), str(combat.get("interjections", 0)),
+			str(combat.get("kills_stolen", 0))])
+		lines.append("  %s help calls, %s pledges made / %s kept, %s recoveries from being downed" % [
+			str(combat.get("help_calls", 0)), str(combat.get("pledges_made", 0)),
+			str(combat.get("pledges_kept", 0)),
+			str(combat.get("recoveries_from_downed", 0))])
 
 	var lin: Dictionary = report.get("lineage", {})
 	if not lin.is_empty():

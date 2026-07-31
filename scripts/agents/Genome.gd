@@ -43,9 +43,14 @@ const NAMES: PackedStringArray = [
 	"attachment",        ## reluctance to release or sacrifice a Pokemon
 	"generosity",        ## willingness to hand money to others
 	"materialism",       ## taste for held items over consumables
+	"opportunism",       ## appetite for interjecting into other people's fights
+	"solidarity",        ## answering help calls and honouring pledges
+	"pledge_rate",       ## frequency of promising things to draw others in
+	"focus_threat",      ## in-battle: hit the danger rather than the wounded
+	"self_preservation", ## bailing out of a fight that has turned
 ]
 
-const COUNT: int = 25
+const COUNT: int = 30
 
 var values: PackedFloat32Array = PackedFloat32Array()
 ## Cumulative drift per gene since spawn, for the inspector.

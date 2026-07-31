@@ -37,6 +37,8 @@ CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache")
 
 PBS_BASE = "https://raw.githubusercontent.com/Maruno17/pokemon-essentials/master/PBS"
 POKEAPI = "https://pokeapi.co/api/v2"
+SPRITES_BASE = "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon"
+SPRITE_DIR = os.path.join(ROOT, "assets", "sprites", "pokemon")
 
 PBS_FILES = ["pokemon", "moves", "types", "abilities"]
 
@@ -349,6 +351,46 @@ def build_growth(offline: bool) -> dict:
 
 # --------------------------------------------------------------------------
 
+def fetch_sprites(species: dict, offline: bool = False) -> dict:
+    """Pull front-facing sprites from the PokeAPI sprites repository.
+
+    These are the little 96x96 PNGs the games' own data set ships, which is
+    exactly what a 2.5D billboard wants. They are tiny - the whole national dex
+    is well under a megabyte - so the entire set is committed and the game never
+    needs the network. Species whose sprite is missing fall back to the
+    procedural creature generator at runtime.
+    """
+    os.makedirs(SPRITE_DIR, exist_ok=True)
+    got, skipped, failed = 0, 0, []
+    for sid, entry in sorted(species.items(), key=lambda kv: kv[1]["dex"]):
+        dex = int(entry["dex"])
+        path = os.path.join(SPRITE_DIR, "%d.png" % dex)
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            skipped += 1
+            continue
+        if offline:
+            failed.append(sid)
+            continue
+        url = "%s/%d.png" % (SPRITES_BASE, dex)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "death-game-baker/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+            if not data:
+                raise ValueError("empty")
+            with open(path, "wb") as fh:
+                fh.write(data)
+            got += 1
+        except Exception as exc:  # noqa: BLE001 - any failure just means fallback art
+            failed.append("%s(%d): %s" % (sid, dex, exc))
+        if (got + skipped) % 100 == 0:
+            print("    %d/%d ..." % (got + skipped, len(species)))
+    total = sum(1 for f in os.listdir(SPRITE_DIR) if f.endswith(".png"))
+    return {"downloaded": got, "already_present": skipped,
+            "failed": len(failed), "on_disk": total,
+            "examples_failed": failed[:5]}
+
+
 def write_json(name: str, payload) -> None:
     os.makedirs(DATA, exist_ok=True)
     path = os.path.join(DATA, name)
@@ -361,6 +403,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--offline", action="store_true", help="use tools/.cache only")
     ap.add_argument("--skip-validate", action="store_true", help="skip PokeAPI type cross-check")
+    ap.add_argument("--skip-sprites", action="store_true", help="do not fetch sprite art")
     args = ap.parse_args()
 
     print("fetching Pokemon Essentials PBS ...")
@@ -412,6 +455,12 @@ def main() -> int:
     if missing_ab:
         print("  ! %d unknown abilities referenced: %s" % (len(missing_ab), sorted(missing_ab)[:6]))
 
+    sprites = {"skipped": True}
+    if not args.skip_sprites:
+        print("fetching sprites from the PokeAPI sprites repository ...")
+        sprites = fetch_sprites(species, args.offline)
+        print("  %s" % sprites)
+
     print("writing data/ ...")
     write_json("types.json", types)
     write_json("moves.json", moves)
@@ -425,6 +474,7 @@ def main() -> int:
             "essentials": PBS_BASE,
             "pokeapi": POKEAPI,
         },
+        "sprites": sprites,
         "counts": {
             "species": len(species),
             "moves": len(moves),

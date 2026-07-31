@@ -145,9 +145,7 @@ func _on_battle_resolved(result: Dictionary) -> void:
 	# Snap the camera to a fight only if the viewer is not busy watching someone.
 	if rig.follow_target != null:
 		return
-	var victor_id: int = int(result["a"]["id"]) if int(result["winner"]) == 0 \
-		else int(result["b"]["id"])
-	var entity = director.entity_by_id(victor_id)
+	var entity = director.entity_by_id(int(result.get("victor", -1)))
 	if entity != null and entity.visible:
 		rig.target_focus = entity.global_position
 
@@ -163,8 +161,9 @@ func _on_run_finished(report: Dictionary) -> void:
 		str(econ.get("purchases", 0)), str(econ.get("items_used", 0)),
 		str(econ.get("money_gifted", 0)), str(econ.get("pokemon_released", 0)),
 		str(econ.get("prizes_declined", 0)), Chronicle.total_written])
-	print("       well: %s visits, %s ticks spent there" % [
-		str(econ.get("well_visits", 0)), str(econ.get("well_ticks", 0))])
+	print("       well: %s visits, %s ticks | combat: %s" % [
+		str(econ.get("well_visits", 0)), str(econ.get("well_ticks", 0)),
+		JSON.stringify(report.get("combat", {}))])
 	print("       actions: %s" % JSON.stringify(report.get("actions", {})))
 	if _verbose_report:
 		print(JSON.stringify(_trim_report(report), "  "))

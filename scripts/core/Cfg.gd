@@ -157,8 +157,25 @@ var log_battle_turns: bool = true
 var log_learning: bool = true
 
 # ------------------------------------------------------------------ battle
+## Battles are live: one turn resolves every this many seconds of simulation
+## time, so a fight is a thing that happens in the world over ten or twenty
+## seconds rather than an instant result. That window is what gives anyone else
+## the chance to walk over and interject.
+var battle_turn_seconds: float = 0.55
 ## Safety valve: battles longer than this are decided on remaining HP.
-var battle_max_turns: int = 300
+var battle_max_turns: int = 90
+## How close an entity must be to an ongoing fight to join it.
+var interject_range: float = 12.0
+## Minimum seconds between one trainer's calls for help.
+var help_call_cooldown: float = 5.0
+## A downed trainer has until the end of the round to find a Pokemon.
+var downed_grace_rounds: int = 1
+## Money per point of BST when buying a Pokemon from the well.
+var pokemon_price_per_bst: float = 3.2
+var pokemon_price_floor: int = 700
+## Rampager overworld speed = base + factor * (true Speed stat).
+var wild_speed_base: float = 3.2
+var wild_speed_per_stat: float = 0.028
 ## Multiplier on exp from beating another trainer's Pokemon.
 var trainer_exp_bonus: float = 1.5
 
