@@ -15,7 +15,7 @@ const CHUNK: int = 16
 
 enum Block {
 	AIR = 0, GRASS, DIRT, STONE, SAND, WATER, TRUNK, LEAF,
-	OBSIDIAN, MARBLE, MOSS, EMBER, SNOW, CRYSTAL,
+	OBSIDIAN, MARBLE, MOSS, EMBER, SNOW, CRYSTAL, GOLD, WISHWATER,
 }
 
 const BLOCK_COLORS: Dictionary = {
@@ -32,6 +32,8 @@ const BLOCK_COLORS: Dictionary = {
 	Block.EMBER: Color(0.68, 0.24, 0.16),
 	Block.SNOW: Color(0.90, 0.93, 0.97),
 	Block.CRYSTAL: Color(0.45, 0.68, 0.85),
+	Block.GOLD: Color(0.92, 0.76, 0.29),
+	Block.WISHWATER: Color(0.30, 0.72, 0.86, 0.78),
 }
 
 ## Faces as (normal, four corner offsets in CCW order seen from outside).
@@ -60,6 +62,10 @@ var water_level: int = 6
 var blocks: PackedByteArray = PackedByteArray()
 var height_map: PackedInt32Array = PackedInt32Array()
 var walkable: Array[Vector3] = []
+
+## World-space centre of the wishing well, and the height agents stand at there.
+var well_center: Vector3 = Vector3.ZERO
+var well_ground_y: float = 0.0
 
 var terrain_material: Material
 var water_material: Material
@@ -128,7 +134,7 @@ func set_block(x: int, y: int, z: int, b: int) -> void:
 
 func is_solid(x: int, y: int, z: int) -> bool:
 	var b: int = get_block(x, y, z)
-	return b != Block.AIR and b != Block.WATER
+	return b != Block.AIR and b != Block.WATER and b != Block.WISHWATER
 
 
 # ------------------------------------------------------------------- terrain
@@ -219,22 +225,7 @@ func _place_features() -> void:
 	var cx: int = int(size_x / 2)
 	var cz: int = int(size_z / 2)
 
-	# Central spire - a landmark everything can navigate by.
-	var spire_h: int = int(Cfg.arena_height * 0.9)
-	var base_y: int = height_at_cell(cx, cz)
-	for y in range(base_y, base_y + spire_h):
-		var t: float = float(y - base_y) / float(maxi(1, spire_h))
-		var r: int = maxi(0, int(round(4.0 * (1.0 - t))))
-		for dx in range(-r, r + 1):
-			for dz in range(-r, r + 1):
-				if dx * dx + dz * dz > r * r + 1:
-					continue
-				var block: int = Block.OBSIDIAN
-				if t > 0.78:
-					block = Block.CRYSTAL
-				elif (y % 5) == 0:
-					block = Block.MARBLE
-				set_block(cx + dx, y, cz + dz, block)
+	_build_wishing_well(cx, cz)
 
 	# Scattered pillars, groves and ember pits so the arena has cover and
 	# landmarks rather than being an open field.
@@ -242,6 +233,9 @@ func _place_features() -> void:
 	for i in feature_count:
 		var x: int = _stream.randi_range(4, size_x - 5)
 		var z: int = _stream.randi_range(4, size_z - 5)
+		# Keep the well plaza clear - it is the arena's open stage.
+		if Vector2(float(x - cx), float(z - cz)).length() < 15.0:
+			continue
 		var h: int = height_at_cell(x, z)
 		if h <= water_level:
 			continue
@@ -252,6 +246,104 @@ func _place_features() -> void:
 			_make_tree(x, h, z)
 		else:
 			_make_ember_pit(x, h, z)
+
+
+## The wishing well: a marble plaza, a gold-rimmed basin of still water, and a
+## crystal column above it that can be seen from anywhere in the arena. It is
+## the only place money changes hands, and it sits in the most exposed ground
+## on the map - which is the whole point.
+func _build_wishing_well(cx: int, cz: int) -> void:
+	var base_y: int = height_at_cell(cx, cz)
+
+	# Level the plaza so nothing is fighting the terrain at the centre.
+	var plaza_r: int = 11
+	for dx in range(-plaza_r, plaza_r + 1):
+		for dz in range(-plaza_r, plaza_r + 1):
+			var d2: int = dx * dx + dz * dz
+			if d2 > plaza_r * plaza_r:
+				continue
+			var x: int = cx + dx
+			var z: int = cz + dz
+			if x < 1 or z < 1 or x >= size_x - 1 or z >= size_z - 1:
+				continue
+			for y in range(height_at_cell(x, z) + 1, base_y + 1):
+				set_block(x, y, z, Block.MARBLE)
+			for y in range(base_y + 1, size_y):
+				if get_block(x, y, z) == Block.AIR:
+					break
+				set_block(x, y, z, Block.AIR)
+			# A ring of gold inlay marks the boundary of the interaction radius.
+			var ring: bool = d2 >= (plaza_r - 1) * (plaza_r - 1)
+			set_block(x, base_y, z, Block.GOLD if ring else Block.MARBLE)
+			height_map[z * size_x + x] = base_y
+
+	# The basin: a two-course wall with a gold cap, filled with still water.
+	var basin_r: int = 5
+	for dx in range(-basin_r, basin_r + 1):
+		for dz in range(-basin_r, basin_r + 1):
+			var d2b: int = dx * dx + dz * dz
+			if d2b > basin_r * basin_r:
+				continue
+			var x2: int = cx + dx
+			var z2: int = cz + dz
+			var on_wall: bool = d2b > (basin_r - 1) * (basin_r - 1)
+			if on_wall:
+				set_block(x2, base_y + 1, z2, Block.MARBLE)
+				set_block(x2, base_y + 2, z2, Block.GOLD)
+				height_map[z2 * size_x + x2] = base_y + 2
+			else:
+				set_block(x2, base_y + 1, z2, Block.WISHWATER)
+
+	# The column: crystal with gold bands, tall enough to be a landmark.
+	var column_h: int = int(Cfg.arena_height * 0.85)
+	for i in column_h:
+		var y3: int = base_y + 2 + i
+		var r: int = 2 if i < column_h - 6 else 1
+		for dx in range(-r, r + 1):
+			for dz in range(-r, r + 1):
+				if dx * dx + dz * dz > r * r:
+					continue
+				set_block(cx + dx, y3, cz + dz,
+					Block.GOLD if (i % 6) == 0 else Block.CRYSTAL)
+
+	_build_well_glacis(cx, cz, base_y, plaza_r)
+
+	well_center = Vector3(float(cx) + 0.5, float(base_y + 1), float(cz) + 0.5) * Cfg.voxel_size
+	well_ground_y = float(base_y + 1) * Cfg.voxel_size
+
+
+## A stepped glacis all the way around the plaza.
+##
+## Levelling the centre leaves a mesa, and an agent can only step up about one
+## block. Four cardinal ramps are not enough: anyone approaching at any other
+## angle walks into a cliff and presses against it forever, which is exactly
+## the bug this fixes. Instead the whole ring descends one block per tile of
+## radius until it meets the natural ground, so the well is climbable from
+## every direction and still reads as a monument you ascend.
+func _build_well_glacis(cx: int, cz: int, base_y: int, plaza_r: int) -> void:
+	var reach: int = plaza_r + base_y + 2
+	for dx in range(-reach, reach + 1):
+		for dz in range(-reach, reach + 1):
+			var x: int = cx + dx
+			var z: int = cz + dz
+			if x < 2 or z < 2 or x >= size_x - 2 or z >= size_z - 2:
+				continue
+			var r: float = Vector2(float(dx), float(dz)).length()
+			if r <= float(plaza_r) or r > float(reach):
+				continue
+			var target: int = base_y - int(floor(r - float(plaza_r)))
+			var natural: int = height_at_cell(x, z)
+			if target <= natural:
+				continue
+			for fill in range(natural + 1, target + 1):
+				set_block(x, fill, z, Block.STONE)
+			# A gold course every few steps so the ascent reads as deliberate.
+			set_block(x, target, z, Block.GOLD if (target % 4) == 0 else Block.MARBLE)
+			for clear in range(target + 1, size_y):
+				if get_block(x, clear, z) == Block.AIR:
+					break
+				set_block(x, clear, z, Block.AIR)
+			height_map[z * size_x + x] = target
 
 
 func _make_pillar(x: int, y: int, z: int) -> void:
@@ -366,7 +458,7 @@ func _build_chunk(cx: int, cz: int) -> void:
 				var b: int = get_block(x, y, z)
 				if b == Block.AIR:
 					continue
-				if b == Block.WATER:
+				if b == Block.WATER or b == Block.WISHWATER:
 					# Water only needs its top surface.
 					if get_block(x, y + 1, z) == Block.AIR:
 						_emit_face(wverts, wnormals, wcolors, wuvs, windices,
@@ -375,7 +467,7 @@ func _build_chunk(cx: int, cz: int) -> void:
 				for face in 6:
 					var d: Vector3i = FACE_DIRS[face]
 					var nb: int = get_block(x + d.x, y + d.y, z + d.z)
-					if nb != Block.AIR and nb != Block.WATER:
+					if nb != Block.AIR and nb != Block.WATER and nb != Block.WISHWATER:
 						continue
 					_emit_face(verts, normals, colors, uvs, indices, x, y, z, face, b, true)
 
@@ -536,6 +628,23 @@ func is_water_at(world_x: float, world_z: float) -> bool:
 	return height_at_cell(gx, gz) <= water_level
 
 
+## Where the wishing well is. Agents navigate to this, and it is the reference
+## point for every money transaction in the game.
+func well_position() -> Vector3:
+	return well_center if well_center != Vector3.ZERO else world_center()
+
+
+## Is this position close enough to trade at the well?
+func at_well(pos: Vector3) -> bool:
+	var w: Vector3 = well_position()
+	return Vector2(pos.x - w.x, pos.z - w.z).length() <= Cfg.well_radius
+
+
+func distance_to_well(pos: Vector3) -> float:
+	var w: Vector3 = well_position()
+	return Vector2(pos.x - w.x, pos.z - w.z).length()
+
+
 func world_center() -> Vector3:
 	var vs: float = Cfg.voxel_size
 	return Vector3(float(size_x) * 0.5 * vs, ground_height(float(size_x) * 0.5 * vs,
@@ -584,5 +693,7 @@ func stats() -> Dictionary:
 		"chunks": _chunk_nodes.size(),
 		"walkable_tiles": walkable.size(),
 		"water_level": water_level,
+		"well": [snappedf(well_center.x, 0.1), snappedf(well_center.y, 0.1),
+			snappedf(well_center.z, 0.1)],
 		"generated": _generated,
 	}

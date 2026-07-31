@@ -4,10 +4,10 @@ extends RefCounted
 ##
 ## Pipeline, once per decision tick (Cfg.decision_hz):
 ##
-##   perception  ->  feature vector (68 floats)
+##   perception  ->  feature vector (83 floats)
 ##                     |
 ##                     v
-##               neural network  ->  policy bias (7)  +  gene offsets (20)
+##               neural network  ->  policy bias (11)  +  gene offsets (25)
 ##                     |                    |                   |
 ##                     |                    |                   v
 ##                     |                    |          effective genome
@@ -33,17 +33,22 @@ enum Action {
 	SHARE,      ## tell a target something true
 	DECEIVE,    ## tell a target something false
 	ATTACK,     ## initiate a Pokemon battle
-	REGROUP,    ## hold still, recover, watch
+	REGROUP,    ## hold still, watch, wait out the round
+	SEEK_WELL,  ## head for the wishing well at the centre
+	SACRIFICE,  ## give a Pokemon to the well for money
+	PURCHASE,   ## spend money on an item
+	GIFT,       ## hand money to a nearby trainer
 }
 
-const ACTION_COUNT: int = 7
+const ACTION_COUNT: int = 11
 const ACTION_NAMES: PackedStringArray = [
 	"approach", "withdraw", "wander", "share", "deceive", "attack", "regroup",
+	"seek_well", "sacrifice", "purchase", "gift",
 ]
 
 const NEIGHBOR_SLOTS: int = 4
-const NEIGHBOR_FEATURES: int = 8
-const SELF_FEATURES: int = 16
+const NEIGHBOR_FEATURES: int = 9
+const SELF_FEATURES: int = 22
 const FEATURE_SIZE: int = SELF_FEATURES + NEIGHBOR_SLOTS * NEIGHBOR_FEATURES + Genome.COUNT
 
 ## How strongly the network is allowed to shift a basal score, and to offset a
@@ -75,6 +80,14 @@ var _trace: Array = []
 var _action_counts: PackedInt32Array = PackedInt32Array()
 var _reward_log: Array = []
 
+## Self-adaptive mutation strength, carried in the genotype and mutated
+## log-normally each generation, so a converged lineage can quieten its own
+## search while a struggling one widens it.
+var mutation_sigma: float = 0.0
+## Which generation this brain descends from, and how it was made.
+var generation: int = 0
+var lineage_tag: String = "founder"
+
 
 func _init(id: int, rng: RandomStream) -> void:
 	agent_id = id
@@ -85,6 +98,7 @@ func _init(id: int, rng: RandomStream) -> void:
 	beliefs = BeliefStore.new(id)
 	beliefs.set_stream(rng)
 	exploration = Cfg.nn_exploration
+	mutation_sigma = Cfg.mutation_sigma
 	effective_genes = genome.values.duplicate()
 	_action_counts.resize(ACTION_COUNT)
 
@@ -123,8 +137,19 @@ func decide(ctx: Dictionary) -> Dictionary:
 	var scored: Array = _score_actions(ctx, neighbours)
 	var logits := PackedFloat32Array()
 	logits.resize(ACTION_COUNT)
+	# Sticking with the previous choice is worth something. Without it an agent
+	# re-deciding four times a second oscillates between approach and withdraw
+	# and never actually arrives anywhere - it walks to the well and turns back
+	# the moment anything looks dangerous. `patience` sets how committed it is.
+	var commitment: float = 26.0 * gene("patience")
 	for a in ACTION_COUNT:
 		var basal: float = float(scored[a]["score"])
+		if a == last_action:
+			# A journey to a fixed destination is worth more commitment than a
+			# reflex is: the well is a long walk across open ground and it pays
+			# nothing until you arrive, so abandoning it halfway is the worst of
+			# both options.
+			basal += commitment * (2.4 if a == Action.SEEK_WELL else 1.0)
 		if not bool(scored[a]["legal"]):
 			logits[a] = -1e6
 		else:
@@ -167,8 +192,11 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 	var hp: float = float(me.get("hp", 1.0))
 	var my_power: float = maxf(1.0, float(me.get("power", 1.0)))
 	var party_size: int = int(me.get("party_size", 1))
+	# Round one is a grace period only in the sense that no rampagers have been
+	# released yet. Every action, attacking included, is on the table from the
+	# first tick - which is exactly what makes the opening round tense.
 	var grace: bool = bool(rnd.get("grace", false))
-	var can_attack: bool = bool(legal.get("attack", false)) and not grace
+	var can_attack: bool = bool(legal.get("attack", false))
 	var can_share: bool = bool(legal.get("share", false))
 
 	var g_agg: float = gene("aggression")
@@ -185,6 +213,32 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 	var g_flee: float = gene("flee_threshold")
 	var g_share: float = gene("share_rate")
 	var g_lie: float = gene("deceit_rate")
+	var g_avarice: float = gene("avarice")
+	var g_thrift: float = gene("thrift")
+	var g_attach: float = gene("attachment")
+	var g_generous: float = gene("generosity")
+	var g_material: float = gene("materialism")
+
+	var econ: Dictionary = ctx.get("economy", {})
+	var money: float = float(econ.get("money", 0))
+	var at_well: bool = bool(econ.get("at_well", false))
+	var well_proximity: float = clampf(float(econ.get("well_proximity", 0.0)), 0.0, 1.0)
+	var party_full: bool = bool(econ.get("party_full", false))
+	var can_buy: bool = bool(econ.get("can_buy", false))
+	var best_item_value: float = float(econ.get("best_item_value", 0.0))
+	var best_item_held: bool = bool(econ.get("best_item_is_held", false))
+	var sacrifice_value: float = float(econ.get("sacrifice_value", 0.0))
+	var can_sacrifice: bool = bool(econ.get("can_sacrifice", false))
+	var heal_need: float = clampf(float(econ.get("heal_need", 0.0)), 0.0, 1.0)
+	# How poor this agent feels. Measured against a comfortable purse rather
+	# than against the cheapest item on the shelf - an agent holding exactly one
+	# Potion's worth of money is not wealthy, and should still want more.
+	var comfortable: float = maxf(1.0, float(econ.get("comfortable_purse", 2400)))
+	var broke: float = clampf(1.0 - money / comfortable, 0.0, 1.0)
+
+	# How exposed the centre feels right now: crowded plus hurt is dangerous.
+	var hp_danger_at_centre: float = clampf(
+		(1.0 - hp) * 0.7 + float(neighbours.size()) / 6.0 * 0.5, 0.0, 1.0)
 
 	var results: Array = []
 	for a in ACTION_COUNT:
@@ -203,7 +257,45 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 	if neighbours.is_empty():
 		regroup += 10.0
 	results[Action.REGROUP] = {"score": regroup, "target": -1, "legal": true,
-		"reason": "recover"}
+		"reason": "hold"}
+
+	# --- the wishing well ---------------------------------------------------
+	# The centre of the map is the only place money changes hands, and it is
+	# also the most exposed ground on it. Wanting something from the well is
+	# always a decision to walk into the open.
+	var well_pull: float = 12.0
+	well_pull += 46.0 * g_avarice * broke
+	well_pull += 40.0 * heal_need * clampf(money / comfortable, 0.0, 1.5) * (1.0 - g_thrift)
+	well_pull += 34.0 * best_item_value * (1.0 - g_thrift)
+	well_pull += 30.0 * (1.0 if party_full else 0.0) * (1.0 - g_attach)
+	well_pull += 26.0 * g_material * (1.0 if can_buy else 0.0)
+	well_pull -= 18.0 * (1.0 - well_proximity)
+	well_pull -= 24.0 * g_cau * maxf(0.0, hp_danger_at_centre)
+	if at_well:
+		well_pull -= 26.0
+	results[Action.SEEK_WELL] = {"score": well_pull, "target": -1, "legal": true,
+		"reason": "well %.2f" % well_proximity}
+
+	var sac: float = 14.0
+	sac += 72.0 * g_avarice * broke
+	sac += 50.0 * (1.0 if party_full else 0.0) * (1.0 - g_attach)
+	sac += 34.0 * heal_need * broke
+	sac += 0.05 * sacrifice_value
+	sac -= 40.0 * g_attach
+	# Gutting a small party is usually suicide, but it is not forbidden - an
+	# agent that has learned money wins games is allowed to make that trade.
+	if party_size <= 2:
+		sac -= 25.0
+	results[Action.SACRIFICE] = {"score": sac, "target": -1,
+		"legal": at_well and can_sacrifice, "reason": "worth %d" % int(sacrifice_value)}
+
+	var buy: float = 8.0
+	buy += 58.0 * best_item_value
+	buy += 34.0 * heal_need
+	buy += 22.0 * g_material * (1.0 if best_item_held else 0.0)
+	buy -= 46.0 * g_thrift
+	results[Action.PURCHASE] = {"score": buy, "target": -1,
+		"legal": at_well and can_buy, "reason": "value %.2f" % best_item_value}
 
 	# --- per-neighbour options ----------------------------------------------
 	for n in neighbours:
@@ -283,6 +375,20 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 				results[Action.DECEIVE] = {"score": deceive, "target": nid,
 					"legal": deceive_legal, "reason": "edge %.2f" % edge}
 
+		# ---- gifting money --------------------------------------------------
+		var gift: float = 10.0
+		if not is_wild and money > 0.0:
+			gift += 62.0 * g_generous * clampf(0.6 + trust_n, 0.0, 1.6)
+			gift += 20.0 * g_herd * proximity
+			gift += 16.0 * g_soc
+			gift -= 26.0 * g_avarice
+			gift -= 18.0 * broke
+			var gift_legal: bool = in_range and not is_wild and money > 0.0
+			if gift > float(results[Action.GIFT]["score"]) or not bool(results[Action.GIFT]["legal"]):
+				if gift_legal or not bool(results[Action.GIFT]["legal"]):
+					results[Action.GIFT] = {"score": gift, "target": nid,
+						"legal": gift_legal, "reason": "trust %.2f" % trust_n}
+
 		# ---- movement -------------------------------------------------------
 		# Approaching is instrumental: it is worth roughly what the thing it
 		# enables is worth, discounted by how far away we are.
@@ -303,15 +409,17 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 		# Withdrawing is about danger, and about who is closing on us.
 		var danger: float = maxf(0.0, -edge)
 		var withdraw: float = 6.0
-		withdraw += 60.0 * danger * (0.4 + g_cau)
-		withdraw += 34.0 * maxf(0.0, g_flee - hp) * (0.5 + g_cau)
-		withdraw += 26.0 * danger * maxf(0.0, approaching)
+		# Fear scales with how close the threat actually is. Without this an
+		# agent panics at something on the far side of the arena and spends the
+		# whole game backing away from everything at once.
+		withdraw += 44.0 * danger * (0.4 + g_cau) * (0.35 + 0.65 * proximity)
+		withdraw += 30.0 * maxf(0.0, g_flee - hp) * (0.5 + g_cau)
+		withdraw += 26.0 * danger * maxf(0.0, approaching) * proximity
 		withdraw -= 30.0 * g_agg * maxf(0.0, edge)
-		withdraw += 14.0 * proximity * danger
 		if is_wild:
 			withdraw += 20.0 * g_cau
 		if grace:
-			withdraw -= 25.0
+			withdraw -= 10.0
 		if withdraw > float(results[Action.WITHDRAW]["score"]):
 			results[Action.WITHDRAW] = {"score": withdraw, "target": nid,
 				"legal": true, "reason": "danger %.2f" % danger}
@@ -330,6 +438,8 @@ func _score_actions(ctx: Dictionary, neighbours: Array) -> Array:
 		results[Action.WITHDRAW]["legal"] = false
 	else:
 		results[Action.WITHDRAW]["legal"] = true
+	if int(results[Action.GIFT]["target"]) < 0:
+		results[Action.GIFT]["legal"] = false
 	return results
 
 
@@ -372,6 +482,14 @@ func _build_features(ctx: Dictionary, neighbours: Array) -> PackedFloat32Array:
 	x[14] = clampf(float(me.get("kos", 0)) / 12.0, 0.0, 1.0)
 	x[15] = max_danger
 
+	var econ: Dictionary = ctx.get("economy", {})
+	x[16] = clampf(float(econ.get("money", 0)) / 8000.0, 0.0, 1.0)
+	x[17] = 1.0 if bool(econ.get("party_full", false)) else 0.0
+	x[18] = clampf(float(econ.get("bag_count", 0)) / 10.0, 0.0, 1.0)
+	x[19] = clampf(float(econ.get("well_proximity", 0.0)), 0.0, 1.0)
+	x[20] = 1.0 if bool(econ.get("at_well", false)) else 0.0
+	x[21] = clampf(float(econ.get("heal_need", 0.0)), 0.0, 1.0)
+
 	# Neighbours, nearest first.
 	var sorted: Array = neighbours.duplicate()
 	sorted.sort_custom(func(a, b): return float(a["distance"]) < float(b["distance"]))
@@ -390,6 +508,8 @@ func _build_features(ctx: Dictionary, neighbours: Array) -> PackedFloat32Array:
 		x[base + 5] = clampf(0.5 + beliefs.trust_in(nid) * 0.5, 0.0, 1.0)
 		x[base + 6] = 1.0 if beliefs.knows_anything_about(nid) else 0.0
 		x[base + 7] = 1.0 if beliefs.known_liars().has(nid) else 0.0
+		var their_money = beliefs.recall(nid, BeliefStore.MONEY)
+		x[base + 8] = clampf(float(their_money) / 8000.0, 0.0, 1.0) if their_money != null else 0.0
 
 	var gene_base: int = SELF_FEATURES + NEIGHBOR_SLOTS * NEIGHBOR_FEATURES
 	for g in Genome.COUNT:
@@ -483,6 +603,148 @@ func lie_probability() -> float:
 	return clampf(gene("deceit_rate") * (1.15 - gene("honesty")), 0.0, 0.95)
 
 
+# ------------------------------------------------------- party management
+## With a hard six-slot cap, taking a prize means giving something up. The
+## agent weighs the newcomer against its weakest member, discounted by how
+## attached it is to what it already has, and can simply decline.
+func evaluate_recruit(candidate: PokemonInstance, party: Array) -> Dictionary:
+	var verdict: Dictionary = {"accept": false, "release": null, "reason": ""}
+	if candidate == null:
+		return verdict
+	if party.size() < Cfg.party_slots:
+		verdict["accept"] = true
+		verdict["reason"] = "free slot"
+		return verdict
+
+	var worst: PokemonInstance = null
+	var worst_value: float = 1e12
+	for p in party:
+		var v: float = _appraise(p)
+		if v < worst_value:
+			worst_value = v
+			worst = p
+	if worst == null:
+		return verdict
+
+	var incoming: float = _appraise(candidate)
+	# Attachment is a real cost: a sentimental agent needs a much better
+	# candidate before it will part with anyone.
+	var threshold: float = worst_value * (1.0 + 0.55 * gene("attachment"))
+	threshold *= (1.15 - 0.3 * gene("greed"))
+	if incoming > threshold:
+		verdict["accept"] = true
+		verdict["release"] = worst
+		verdict["reason"] = "%.0f beats %.0f" % [incoming, threshold]
+	else:
+		verdict["reason"] = "%.0f under %.0f" % [incoming, threshold]
+	return verdict
+
+
+## What a Pokemon is worth to this agent. Greedy agents read raw power; others
+## weight what is healthy and usable right now.
+func _appraise(p: PokemonInstance) -> float:
+	if p == null:
+		return 0.0
+	var greed: float = gene("greed")
+	var value: float = float(p.total_true_stats()) * (0.45 + 0.7 * greed)
+	value += float(p.level) * 4.0
+	value += p.hp_fraction() * 220.0 * (1.0 - 0.5 * greed)
+	if p.held_item != "":
+		value += 90.0 * gene("materialism")
+	if p.original_owner_id == agent_id:
+		value *= (1.0 + 0.25 * gene("attachment"))
+	return value
+
+
+## Which Pokemon this agent is willing to feed to the well. Never the last one,
+## and never - if it can help it - the one carrying the team.
+func choose_sacrifice(party: Array) -> PokemonInstance:
+	if party.size() < 2:
+		return null
+	var worst: PokemonInstance = null
+	var worst_value: float = 1e12
+	for p in party:
+		var v: float = _appraise(p)
+		# A greedy agent values the payout too, so a big useless Pokemon is
+		# more tempting than a small useless one.
+		v -= float(p.total_true_stats()) * 0.35 * gene("avarice")
+		if v < worst_value:
+			worst_value = v
+			worst = p
+	return worst
+
+
+## Pick something to buy. Returns "" if nothing on the shelf is worth it.
+func choose_purchase(affordable: Array, party: Array, money: int) -> String:
+	var best: String = ""
+	var best_score: float = 0.0
+	var thrift: float = gene("thrift")
+	var material: float = gene("materialism")
+	for item_id in affordable:
+		var use: float = ItemCatalog.usefulness(String(item_id), party)
+		if use <= 0.0:
+			continue
+		var cost: float = float(ItemCatalog.price(String(item_id)))
+		# Value per coin, tilted by how much this agent likes durable goods.
+		var score: float = use / maxf(1.0, cost / 1000.0)
+		if ItemCatalog.is_held(String(item_id)):
+			score *= 0.75 + 0.9 * material
+		else:
+			score *= 1.15 - 0.4 * material
+		# The thrifty want a wide margin before parting with anything.
+		if cost > float(money) * (0.35 + 0.55 * (1.0 - thrift)):
+			score *= 0.45
+		if score > best_score:
+			best_score = score
+			best = String(item_id)
+	return best if best_score > 0.35 + 0.5 * thrift else ""
+
+
+## How much of the purse to hand over.
+func gift_amount(money: int) -> int:
+	var frac: float = clampf(gene("generosity") * Cfg.max_gift_fraction, 0.05, Cfg.max_gift_fraction)
+	return maxi(1, int(float(money) * frac))
+
+
+# ------------------------------------------------------------- inheritance
+static func expected_topology() -> Array:
+	return [FEATURE_SIZE, Cfg.nn_hidden_a, Cfg.nn_hidden_b, ACTION_COUNT + Genome.COUNT]
+
+
+## Everything worth inheriting: the connectome as it stands *after* a lifetime
+## of learning, the drifted basal parameters, the annealed exploration rate and
+## the self-adaptive mutation strength.
+func to_genotype() -> Dictionary:
+	return {
+		"net": net.to_genotype(),
+		"genes": genome.to_array(),
+		"exploration": snappedf(exploration, 0.0001),
+		"sigma": snappedf(mutation_sigma, 0.00001),
+		"baseline": snappedf(baseline, 0.0001),
+		"generation": generation,
+		"lineage": lineage_tag,
+	}
+
+
+## Overwrite this brain with an inherited genotype. Returns false if the saved
+## topology does not match this build, in which case the caller keeps the fresh
+## random brain rather than loading meaningless weights.
+func load_genotype(data: Dictionary) -> bool:
+	var loaded: NeuralNet = NeuralNet.from_genotype(data.get("net", {}))
+	if loaded == null or not loaded.matches_topology(expected_topology()):
+		return false
+	net = loaded
+	genome = Genome.from_array(data.get("genes", []))
+	exploration = clampf(float(data.get("exploration", Cfg.nn_exploration)), 0.02, 1.0)
+	mutation_sigma = clampf(float(data.get("sigma", Cfg.mutation_sigma)),
+		Cfg.mutation_sigma_min, Cfg.mutation_sigma_max)
+	baseline = float(data.get("baseline", 0.0))
+	generation = int(data.get("generation", 0))
+	lineage_tag = String(data.get("lineage", "inherited"))
+	effective_genes = genome.values.duplicate()
+	return true
+
+
 func last_action_name() -> String:
 	return ACTION_NAMES[clampi(last_action, 0, ACTION_COUNT - 1)]
 
@@ -507,6 +769,9 @@ func summary() -> Dictionary:
 		"genes": genome.as_dict(),
 		"gene_drift": genome.drift_dict(),
 		"total_gene_drift": snappedf(genome.total_drift(), 0.0001),
+		"generation": generation,
+		"lineage": lineage_tag,
+		"mutation_sigma": snappedf(mutation_sigma, 0.00001),
 		"recent_rewards": _reward_log.slice(maxi(0, _reward_log.size() - 12)),
 		"beliefs": beliefs.stats(),
 	}

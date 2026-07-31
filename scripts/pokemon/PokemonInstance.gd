@@ -29,6 +29,8 @@ var stats: Dictionary = {}
 var hp: int = 0
 var status: String = ""          ## "", burn, poison, toxic, paralysis, sleep, freeze
 var status_counter: int = 0      ## sleep turns remaining / toxic counter
+## Held item id from ItemCatalog, or "" for none. Bought at the wishing well.
+var held_item: String = ""
 
 ## Bookkeeping for the death game itself.
 var owner_id: int = -1
@@ -188,6 +190,16 @@ func power_score() -> float:
 	return total * (0.55 + 0.45 * hp_fraction())
 
 
+## The sum of the six computed stats. This is what the wishing well pays for a
+## sacrifice, so it prices a Pokemon by what it actually is right now - species,
+## level, IVs, EVs and nature all folded in - rather than by base stats alone.
+func total_true_stats() -> int:
+	var total: int = 0
+	for k in STAT_KEYS:
+		total += int(stats.get(k, 0))
+	return total
+
+
 func display_name() -> String:
 	var n: String = Dex.species_name(species_id)
 	return "%s Lv%d" % [n, level]
@@ -214,20 +226,20 @@ func full_restore() -> void:
 		slot["pp"] = slot["max_pp"]
 
 
-## Out-of-battle passive recovery between fights.
-func regenerate(fraction: float) -> void:
-	if is_fainted():
-		# Fainted party members revive slowly rather than being dead weight.
-		hp = clampi(hp + maxi(1, int(float(max_hp()) * fraction * 0.5)), 0, max_hp())
-		if hp > 0:
-			status = ""
-			status_counter = 0
+## Recovery happens only at a round boundary. Nothing heals mid-round, which
+## is what gives shop-bought potions and revives their value.
+func restore_between_rounds(fraction: float) -> void:
+	if fraction >= 1.0:
+		full_restore()
 		return
-	if hp < max_hp():
-		hp = clampi(hp + maxi(1, int(float(max_hp()) * fraction)), 0, max_hp())
+	var target: int = maxi(1, int(float(max_hp()) * fraction))
+	hp = clampi(maxi(hp, target), 0, max_hp())
+	if hp > 0:
+		status = ""
+		status_counter = 0
 	for slot in move_slots:
-		if int(slot["pp"]) < int(slot["max_pp"]):
-			slot["pp"] = mini(int(slot["max_pp"]), int(slot["pp"]) + 1)
+		slot["pp"] = mini(int(slot["max_pp"]),
+			int(slot["pp"]) + maxi(1, int(float(slot["max_pp"]) * fraction)))
 
 
 # ----------------------------------------------------------------- progression
@@ -347,6 +359,8 @@ func summary() -> Dictionary:
 		"types": types(),
 		"bst": bst(),
 		"ability": ability_id,
+		"held_item": held_item,
+		"true_stat_total": total_true_stats(),
 		"nature": nature_id,
 		"gender": gender,
 		"shiny": shiny,
@@ -363,7 +377,14 @@ func short() -> String:
 	var tag: String = ""
 	if status != "":
 		tag = " [%s]" % status.substr(0, 3).to_upper()
+	if held_item != "":
+		tag += " @%s" % ItemCatalog.item_name(held_item)
 	return "%s Lv%d (%d/%d)%s" % [Dex.species_name(species_id), level, hp, max_hp(), tag]
+
+
+## Can this species still evolve? Eviolite needs to know.
+func can_still_evolve() -> bool:
+	return not Dex.get_species(species_id).get("evolutions", []).is_empty()
 
 
 func clone() -> PokemonInstance:
@@ -387,6 +408,7 @@ func clone() -> PokemonInstance:
 	p.hp = hp
 	p.status = status
 	p.status_counter = status_counter
+	p.held_item = held_item
 	p.owner_id = owner_id
 	p.original_owner_id = original_owner_id
 	p.origin = origin

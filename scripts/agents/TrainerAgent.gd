@@ -18,7 +18,8 @@ const NAME_SUFFIX: PackedStringArray = [
 	"hale", "vane", "lock", "rune", "shaw", "fell", "burn", "crest", "mont", "reed",
 ]
 
-## Mainline party size. A trainer may own more; only six ever fight.
+## Hard party cap. There is no reserve any more: six is all a trainer can hold,
+## so every prize is a decision about who to let go of.
 const PARTY_SLOTS: int = 6
 
 signal state_changed(agent: TrainerAgent)
@@ -69,6 +70,23 @@ var distance_travelled: float = 0.0
 var rounds_survived: int = 0
 var last_decision: Dictionary = {}
 
+# --- economy --------------------------------------------------------------
+var money: int = 0
+## item id -> count
+var bag: Dictionary = {}
+var money_earned: int = 0
+var money_spent: int = 0
+var money_given: int = 0
+var money_received: int = 0
+var sacrifices: int = 0
+var purchases: int = 0
+var releases: int = 0
+var recruits_declined: int = 0
+var items_used: int = 0
+var well_visits: int = 0
+var well_ticks: int = 0
+var _at_well_last_tick: bool = false
+
 
 static func generate_name(index: int, rng: RandomStream) -> String:
 	var a: String = NAME_PREFIX[rng.randi_range(0, NAME_PREFIX.size() - 1)]
@@ -90,6 +108,7 @@ func setup(agent_id: int, agent_name: String, starting_party: Array,
 			p.original_owner_id = id
 		party.append(p)
 
+	money = Cfg.start_money
 	brain = AgentBrain.new(id, rng.fork(id))
 	decision_phase = rng.randf()
 	speed_scale = rng.randf_range(0.88, 1.14)
@@ -112,24 +131,39 @@ func alive_party() -> Array:
 	return out
 
 
-## The six that actually take the field, mainline style: healthy Pokemon first,
-## strongest first within that. A trainer who has stolen a dozen keeps them all
-## on the roster, but only ever fights with six - which stops the leaders from
-## snowballing into unfightable twenty-Pokemon walls.
+## The party is the whole party - the cap is enforced on acquisition, not here.
 func battle_party() -> Array:
-	if party.size() <= PARTY_SLOTS:
-		return party.duplicate()
-	var ranked: Array = party.duplicate()
-	ranked.sort_custom(func(a, b):
-		if a.is_fainted() != b.is_fainted():
-			return not a.is_fainted()
-		return a.power_score() > b.power_score())
-	return ranked.slice(0, PARTY_SLOTS)
+	return party.duplicate()
 
 
-## Is this Pokemon one of the six currently fielded?
-func is_in_active_six(mon: PokemonInstance) -> bool:
-	return battle_party().has(mon)
+func party_is_full() -> bool:
+	return party.size() >= PARTY_SLOTS
+
+
+## How badly this trainer needs healing, in [0, 1]. Drives well-seeking and
+## purchase choices, and matters because nothing heals until the round ends.
+func heal_need() -> float:
+	if party.is_empty():
+		return 0.0
+	var need: float = 0.0
+	for p in party:
+		need += 1.0 - p.hp_fraction()
+	return clampf(need / float(party.size()), 0.0, 1.0)
+
+
+func weakest_member() -> PokemonInstance:
+	var worst: PokemonInstance = null
+	for p in party:
+		if worst == null or p.power_score() < worst.power_score():
+			worst = p
+	return worst
+
+
+func bag_count() -> int:
+	var total: int = 0
+	for k in bag.keys():
+		total += int(bag[k])
+	return total
 
 
 func party_size() -> int:
@@ -180,6 +214,20 @@ func is_available() -> bool:
 	return alive and not in_battle and not alive_party().is_empty()
 
 
+## Move if we can, and if the direct line is blocked by a step too tall, try
+## sliding along it. Without this an agent that wants to reach something behind
+## a rise simply presses into the rise for the rest of the game.
+func _try_step(from: Vector3, dir: Vector3, speed: float, delta: float) -> Vector3:
+	var options: Array = [dir,
+		dir.rotated(Vector3.UP, PI * 0.33), dir.rotated(Vector3.UP, -PI * 0.33),
+		dir.rotated(Vector3.UP, PI * 0.6), dir.rotated(Vector3.UP, -PI * 0.6)]
+	for candidate in options:
+		var next: Vector3 = world.clamp_to_arena(from + candidate.normalized() * speed * delta)
+		if world.ground_height(next.x, next.z) - from.y <= 1.4:
+			return next
+	return from
+
+
 # ------------------------------------------------------------------ movement
 ## Advanced by GameDirector on the fixed simulation clock.
 func advance(delta: float) -> void:
@@ -213,13 +261,9 @@ func advance(delta: float) -> void:
 		var speed: float = Cfg.move_speed * speed_scale
 		if world.is_water_at(global_position.x, global_position.z):
 			speed *= 0.55
-		var step: Vector3 = dir * speed * delta
-		var next: Vector3 = world.clamp_to_arena(global_position + step)
-		# Refuse to walk into a wall of blocks taller than one step up.
-		var target_ground: float = world.ground_height(next.x, next.z)
-		if target_ground - global_position.y > 1.4:
+		var next: Vector3 = _try_step(global_position, dir, speed, delta)
+		if next.is_equal_approx(global_position):
 			wander_dir = wander_dir.rotated(Vector3.UP, PI * 0.5)
-			next = global_position
 		distance_travelled += global_position.distance_to(next)
 		global_position = next
 
@@ -239,18 +283,13 @@ func decision_tick(neighbours: Array, round_info: Dictionary, delta: float) -> v
 	for key in _share_cooldowns.keys():
 		_share_cooldowns[key] = maxf(0.0, float(_share_cooldowns[key]) - delta)
 	brain.beliefs.decay(delta, brain.gene("trust_decay"))
-	_regenerate(delta)
+	_use_items_if_needed()
 
 	var observed: Array = _perceive(neighbours)
 	var ctx: Dictionary = _build_context(observed, round_info)
 	var decision: Dictionary = brain.decide(ctx)
 	last_decision = decision
 	_execute(decision, observed, round_info)
-
-
-func _regenerate(delta: float) -> void:
-	for p in party:
-		p.regenerate(Cfg.regen_rate * delta)
 
 
 ## Turn raw neighbour data into beliefs, and notice who is closing on us.
@@ -310,6 +349,10 @@ func _perceive(neighbours: Array) -> Array:
 			brain.beliefs.observe(nid, BeliefStore.PARTY_POWER, estimate, now)
 			brain.beliefs.observe(nid, BeliefStore.PARTY_SIZE, int(n["party_size"]), now)
 
+		if String(n["kind"]) == "trainer" and dist <= Cfg.interact_range * 1.2:
+			# Close enough to see the purse, which settles any boasting.
+			brain.beliefs.verify(nid, BeliefStore.MONEY, int(other.money),
+				brain.gene("grudge_weight"), now)
 		if String(n["kind"]) == "trainer" and dist <= Cfg.interact_range * 1.8:
 			var top: PokemonInstance = other.strongest() if other.has_method("strongest") else null
 			if top != null:
@@ -384,7 +427,39 @@ func _build_context(observed: Array, round_info: Dictionary) -> Dictionary:
 			"can_receive": bool(n["can_receive"]),
 		})
 	var living: int = alive_party().size()
+	var at_well: bool = world != null and world.at_well(global_position)
+	var affordable: Array = ItemCatalog.affordable(money)
+	var wanted: String = brain.choose_purchase(affordable, party, money)
+	var sac_target: PokemonInstance = brain.choose_sacrifice(party)
+	var well_distance: float = world.distance_to_well(global_position) if world != null else 999.0
+	var span: float = float(Cfg.arena_size) * Cfg.voxel_size * 0.75
+
+	if at_well and not _at_well_last_tick:
+		well_visits += 1
+		Chronicle.write(Chronicle.ECONOMY, "arrive",
+			"%s reaches the wishing well with %d money." % [display_name, money],
+			{"agent": id, "money": money, "party": party.size(),
+				"heal_need": snappedf(heal_need(), 0.01)}, [id])
+	if at_well:
+		well_ticks += 1
+	_at_well_last_tick = at_well
+
 	return {
+		"economy": {
+			"money": money,
+			"bag_count": bag_count(),
+			"at_well": at_well,
+			"well_proximity": clampf(1.0 - well_distance / maxf(1.0, span), 0.0, 1.0),
+			"party_full": party_is_full(),
+			"can_buy": wanted != "",
+			"best_item_value": 0.0 if wanted == "" else ItemCatalog.usefulness(wanted, party),
+			"best_item_is_held": wanted != "" and ItemCatalog.is_held(wanted),
+			"can_sacrifice": sac_target != null and party.size() >= 2,
+			"sacrifice_value": 0.0 if sac_target == null else float(sac_target.total_true_stats()),
+			"heal_need": heal_need(),
+			"cheapest_price": ItemCatalog.cheapest_price(),
+			"comfortable_purse": Cfg.comfortable_purse,
+		},
 		"self": {
 			"hp": party_hp_fraction(),
 			"party_size": party.size(),
@@ -396,7 +471,9 @@ func _build_context(observed: Array, round_info: Dictionary) -> Dictionary:
 		"neighbours": neighbours,
 		"round": round_info,
 		"legal": {
-			"attack": battle_cooldown <= 0.0 and living > 0 and not bool(round_info.get("grace", false)),
+			# Round one bans nothing. It is a grace period only in that no
+			# rampagers have been released yet.
+			"attack": battle_cooldown <= 0.0 and living > 0,
 			"share": true,
 		},
 	}
@@ -474,6 +551,33 @@ func _execute(decision: Dictionary, observed: Array, round_info: Dictionary) -> 
 			move_mode = "hold"
 			_speak(target, true)
 
+		AgentBrain.Action.SEEK_WELL:
+			move_mode = "toward"
+			move_target_id = -1
+			move_target_pos = world.well_position() if world != null else global_position
+			if Cfg.log_movement:
+				Chronicle.write(Chronicle.MOVE, "seek_well",
+					"%s heads for the wishing well (%d money, %d%% hurt)." % [
+						display_name, money, int(heal_need() * 100.0)],
+					{"agent": id, "money": money,
+						"distance": snappedf(world.distance_to_well(global_position), 0.1)
+							if world != null else 0.0}, [id])
+
+		AgentBrain.Action.SACRIFICE:
+			move_mode = "hold"
+			_sacrifice_at_well()
+
+		AgentBrain.Action.PURCHASE:
+			move_mode = "hold"
+			_purchase_at_well()
+
+		AgentBrain.Action.GIFT:
+			if target.is_empty():
+				move_mode = "wander"
+				return
+			move_mode = "hold"
+			_gift_money(target)
+
 		AgentBrain.Action.ATTACK:
 			if target.is_empty():
 				move_mode = "wander"
@@ -484,6 +588,185 @@ func _execute(decision: Dictionary, observed: Array, round_info: Dictionary) -> 
 			if float(target["distance"]) <= Cfg.interact_range and battle_cooldown <= 0.0:
 				if director != null and director.has_method("request_battle"):
 					director.request_battle(self, target["entity"])
+
+
+# ---------------------------------------------------------------- the well
+## Feed a Pokemon to the well. The payout is its true stat total - what it
+## actually is right now, not what its species could theoretically be - so a
+## well-raised Pokemon is worth real money and a fodder pick is worth little.
+func _sacrifice_at_well() -> bool:
+	if world == null or not world.at_well(global_position):
+		return false
+	if party.size() < 2:
+		return false
+	var victim: PokemonInstance = brain.choose_sacrifice(party)
+	if victim == null:
+		return false
+
+	var stat_total: int = victim.total_true_stats()
+	var payout: float = float(stat_total) * Cfg.sacrifice_rate
+	if victim.original_owner_id == id:
+		payout *= Cfg.sacrifice_loyalty_bonus
+	var amount: int = maxi(1, int(payout))
+
+	party.erase(victim)
+	sacrifices += 1
+	money += amount
+	money_earned += amount
+
+	Chronicle.write(Chronicle.ECONOMY, "sacrifice",
+		"%s gave %s to the well and received %d money (stat total %d)." % [
+			display_name, victim.short(), amount, stat_total],
+		{
+			"agent": id, "species": victim.species_id, "level": victim.level,
+			"uid": victim.uid, "stat_total": stat_total, "payout": amount,
+			"own_pokemon": victim.original_owner_id == id,
+			"money_now": money, "party_now": party.size(),
+		}, [id])
+	if billboard != null:
+		billboard.flash(0.9, Color(0.95, 0.80, 0.30))
+	# Giving up a Pokemon for cash is a real trade-off, and the brain has to
+	# learn whether it was worth it from what happens next.
+	brain.reward(-0.18 + 0.0004 * float(amount), "sacrificed_pokemon",
+		{"payout": amount, "species": victim.species_id})
+	state_changed.emit(self)
+	return true
+
+
+func _purchase_at_well() -> bool:
+	if world == null or not world.at_well(global_position):
+		return false
+	var affordable: Array = ItemCatalog.affordable(money)
+	if affordable.is_empty():
+		return false
+	var choice: String = brain.choose_purchase(affordable, party, money)
+	if choice == "":
+		return false
+	var cost: int = ItemCatalog.price(choice)
+	if cost > money:
+		return false
+
+	money -= cost
+	money_spent += cost
+	purchases += 1
+
+	var equipped_to: String = ""
+	if ItemCatalog.is_held(choice):
+		# Held items go straight onto whoever is not carrying anything.
+		var best: PokemonInstance = null
+		for p in party:
+			if p.held_item == "":
+				if best == null or p.power_score() > best.power_score():
+					best = p
+		if best != null:
+			best.held_item = choice
+			equipped_to = best.short()
+		else:
+			bag[choice] = int(bag.get(choice, 0)) + 1
+	else:
+		bag[choice] = int(bag.get(choice, 0)) + 1
+
+	Chronicle.write(Chronicle.ECONOMY, "purchase",
+		"%s bought %s for %d%s (%d money left)." % [
+			display_name, ItemCatalog.item_name(choice), cost,
+			" and gave it to %s" % equipped_to if equipped_to != "" else "", money],
+		{"agent": id, "item": choice, "price": cost, "money_now": money,
+			"equipped_to": equipped_to, "bag": bag.duplicate()}, [id])
+	if billboard != null:
+		billboard.flash(0.7, Color(0.45, 0.85, 1.0))
+	brain.reward(0.12, "bought_item", {"item": choice, "price": cost})
+	return true
+
+
+func _gift_money(target: Dictionary) -> void:
+	var other = target["entity"]
+	if not (other is TrainerAgent) or money <= 0:
+		return
+	var target_id: int = int(target["id"])
+	if float(_share_cooldowns.get(target_id, 0.0)) > 0.0:
+		return
+	_share_cooldowns[target_id] = Cfg.share_cooldown
+	var amount: int = mini(money, brain.gift_amount(money))
+	if amount <= 0:
+		return
+	money -= amount
+	money_given += amount
+	other.receive_money(amount, self)
+	Chronicle.write(Chronicle.ECONOMY, "gift",
+		"%s hands %d money to %s." % [display_name, amount, other.display_name],
+		{"giver": id, "receiver": target_id, "amount": amount,
+			"giver_money_now": money,
+			"generosity": snappedf(brain.gene("generosity"), 0.01)}, [id, target_id])
+	# Generosity has to earn its keep: the giver pays now and can only profit
+	# through whatever the recipient does about it later.
+	brain.reward(-0.05, "gave_money", {"to": target_id, "amount": amount})
+
+
+func receive_money(amount: int, from: TrainerAgent) -> void:
+	money += amount
+	money_received += amount
+	if from != null:
+		brain.beliefs.adjust_trust(from.id, 0.22)
+		brain.reward(0.30, "received_gift", {"from": from.id, "amount": amount})
+
+
+## Spend consumables when they would actually do something. Held items are
+## passive; this is the bag being used between fights.
+func _use_items_if_needed() -> void:
+	if bag.is_empty():
+		return
+	for item_id in bag.keys():
+		if int(bag[item_id]) <= 0:
+			continue
+		var target: PokemonInstance = _best_target_for(String(item_id))
+		if target == null:
+			continue
+		var outcome: String = ItemCatalog.apply_consumable(String(item_id), target)
+		if outcome == "":
+			continue
+		bag[item_id] = int(bag[item_id]) - 1
+		if int(bag[item_id]) <= 0:
+			bag.erase(item_id)
+		items_used += 1
+		Chronicle.write(Chronicle.ECONOMY, "item_used",
+			"%s used %s on %s: %s." % [display_name,
+				ItemCatalog.item_name(String(item_id)),
+				Dex.species_name(target.species_id), outcome],
+			{"agent": id, "item": item_id, "uid": target.uid,
+				"outcome": outcome, "bag": bag.duplicate()}, [id])
+		return  # one item per tick, so a full bag is not dumped at once
+
+
+func _best_target_for(item_id: String) -> PokemonInstance:
+	var kind: String = ItemCatalog.kind(item_id)
+	var best: PokemonInstance = null
+	for p in party:
+		match kind:
+			ItemCatalog.HEAL:
+				if p.is_fainted() or p.hp >= p.max_hp():
+					continue
+				if best == null or p.hp_fraction() < best.hp_fraction():
+					best = p
+			ItemCatalog.REVIVE:
+				if not p.is_fainted():
+					continue
+				if best == null or p.power_score() > best.power_score():
+					best = p
+			ItemCatalog.PP:
+				var dry: bool = false
+				for slot in p.move_slots:
+					if int(slot["pp"]) == 0:
+						dry = true
+				if dry and best == null:
+					best = p
+			ItemCatalog.LEVEL, ItemCatalog.VITAMIN:
+				if p.is_fainted():
+					continue
+				if best == null or p.power_score() > best.power_score():
+					best = p
+			_:
+				continue
+	return best
 
 
 # --------------------------------------------------------------------- speech
@@ -520,7 +803,8 @@ func _compose_claim(listener_id: int, deliberate_lie: bool) -> Dictionary:
 		# Talk about ourselves.
 		subject = id
 		predicate = [BeliefStore.PARTY_SIZE, BeliefStore.PARTY_POWER,
-			BeliefStore.TOP_SPECIES, BeliefStore.TOP_LEVEL][stream.randi_range(0, 3)]
+			BeliefStore.TOP_SPECIES, BeliefStore.TOP_LEVEL,
+			BeliefStore.MONEY][stream.randi_range(0, 4)]
 		honest_value = self_truth(predicate)
 
 	if honest_value == null:
@@ -558,6 +842,8 @@ func self_truth(predicate: String):
 			return global_position
 		BeliefStore.THREAT:
 			return party_power()
+		BeliefStore.MONEY:
+			return money
 		BeliefStore.LANDMARK_SPIRE:
 			return world.world_center() if world != null else Vector3.ZERO
 		BeliefStore.LANDMARK_WATER:
@@ -580,6 +866,11 @@ func _falsify(predicate: String, truth):
 		BeliefStore.TOP_LEVEL:
 			var l: int = int(truth)
 			return clampi(l + stream.randi_range(-14, 14), 1, 100)
+		BeliefStore.MONEY:
+			# Poor-mouthing deflects requests; boasting attracts allies and gifts.
+			var m: int = int(truth)
+			return maxi(0, int(float(m) * (stream.randf_range(0.15, 0.5)
+				if stream.chance(0.5) else stream.randf_range(1.8, 3.5))) + stream.randi_range(-200, 400))
 		BeliefStore.TOP_SPECIES:
 			return Dex.random_species(stream)
 		BeliefStore.LAST_POSITION:
@@ -644,6 +935,45 @@ func end_battle(won: bool) -> void:
 	state_changed.emit(self)
 
 
+## Offer a Pokemon to this trainer. With a hard six-slot cap, a full party
+## turns every prize into a choice: take it and release someone, or walk away.
+## Returns true if it was taken.
+func offer_pokemon(mon: PokemonInstance, source: String) -> bool:
+	if mon == null:
+		return false
+	var verdict: Dictionary = brain.evaluate_recruit(mon, party)
+	if not bool(verdict["accept"]):
+		recruits_declined += 1
+		Chronicle.write(Chronicle.PARTY, "declined",
+			"%s turns down %s - the party is full and nobody is worth releasing (%s)." % [
+				display_name, mon.short(), String(verdict["reason"])],
+			{"agent": id, "species": mon.species_id, "level": mon.level,
+				"source": source, "reason": String(verdict["reason"]),
+				"attachment": snappedf(brain.gene("attachment"), 0.01)}, [id])
+		return false
+
+	var released = verdict["release"]
+	if released != null:
+		release_pokemon(released, "made room for %s" % Dex.species_name(mon.species_id))
+	gain_pokemon(mon, source)
+	return true
+
+
+## Let a Pokemon go. It leaves the game entirely.
+func release_pokemon(mon: PokemonInstance, reason: String) -> void:
+	if mon == null:
+		return
+	party.erase(mon)
+	releases += 1
+	Chronicle.write(Chronicle.PARTY, "released",
+		"%s releases %s (%s)." % [display_name, mon.short(), reason],
+		{"agent": id, "species": mon.species_id, "level": mon.level,
+			"uid": mon.uid, "reason": reason, "party_now": party.size(),
+			"stat_total": mon.total_true_stats()}, [id])
+	brain.reward(-0.12, "released_pokemon", {"species": mon.species_id})
+	state_changed.emit(self)
+
+
 func gain_pokemon(mon: PokemonInstance, source: String) -> void:
 	mon.owner_id = id
 	mon.origin = source
@@ -705,6 +1035,14 @@ func record() -> Dictionary:
 		"lies_detected": lies_detected,
 		"messages_received": messages_received,
 		"rounds_survived": rounds_survived,
+		"money": money,
+		"money_earned": money_earned, "money_spent": money_spent,
+		"money_given": money_given, "money_received": money_received,
+		"sacrifices": sacrifices, "purchases": purchases,
+		"releases": releases, "recruits_declined": recruits_declined,
+		"items_used": items_used, "well_visits": well_visits,
+		"well_ticks": well_ticks,
+		"bag": bag.duplicate(),
 		"distance": snappedf(distance_travelled, 0.1),
 		"eliminated_round": eliminated_at_round,
 		"eliminated_by": eliminated_by,

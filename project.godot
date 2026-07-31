@@ -22,6 +22,7 @@ Cfg="*res://scripts/core/Cfg.gd"
 Rng="*res://scripts/core/Rng.gd"
 Dex="*res://scripts/core/Dex.gd"
 Chronicle="*res://scripts/core/Chronicle.gd"
+Lineage="*res://scripts/sim/Lineage.gd"
 
 [display]
 

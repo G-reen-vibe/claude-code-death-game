@@ -191,6 +191,109 @@ func to_dict() -> Dictionary:
 	}
 
 
+# ------------------------------------------------------------- inheritance
+## Serialise the whole connectome. Weights go out as base64 of the raw float32
+## buffer rather than as JSON numbers: a 100-agent pool is ~340k floats, which
+## is 1.8 MB packed against roughly 4 MB as text, and it round-trips exactly.
+func to_genotype() -> Dictionary:
+	var blobs: Array = []
+	for i in weights.size():
+		blobs.append({
+			"w": Marshalls.raw_to_base64((weights[i] as PackedFloat32Array).to_byte_array()),
+			"b": Marshalls.raw_to_base64((biases[i] as PackedFloat32Array).to_byte_array()),
+		})
+	return {
+		"layers": layer_sizes.duplicate(),
+		"policy_outputs": policy_outputs,
+		"gene_outputs": gene_outputs,
+		"updates": _updates,
+		"blobs": blobs,
+	}
+
+
+static func from_genotype(data: Dictionary) -> NeuralNet:
+	var layers: Array = data.get("layers", [])
+	if layers.size() < 2:
+		return null
+	var n := NeuralNet.new(1, 1, 1, 1, 1, null)
+	n.layer_sizes.clear()
+	for v in layers:
+		n.layer_sizes.append(int(v))
+	n.policy_outputs = int(data.get("policy_outputs", 1))
+	n.gene_outputs = int(data.get("gene_outputs", 1))
+	n._updates = int(data.get("updates", 0))
+	n.weights = []
+	n.biases = []
+	for entry in data.get("blobs", []):
+		var wb: PackedByteArray = Marshalls.base64_to_raw(String(entry["w"]))
+		var bb: PackedByteArray = Marshalls.base64_to_raw(String(entry["b"]))
+		n.weights.append(wb.to_float32_array())
+		n.biases.append(bb.to_float32_array())
+	if n.weights.size() != n.layer_sizes.size() - 1:
+		return null
+	return n
+
+
+## Does this network have the topology the current build expects? A saved pool
+## from an older build with a different feature count must not be loaded into a
+## new one - the weights would be meaningless.
+func matches_topology(expected: Array) -> bool:
+	if layer_sizes.size() != expected.size():
+		return false
+	for i in expected.size():
+		if int(layer_sizes[i]) != int(expected[i]):
+			return false
+	return true
+
+
+## Gaussian perturbation of a fraction of the weights.
+func mutate(sigma: float, rate: float, stream: RandomStream) -> void:
+	for l in weights.size():
+		var w: PackedFloat32Array = weights[l]
+		for i in w.size():
+			if stream.chance(rate):
+				w[i] += stream.gauss() * sigma
+		weights[l] = w
+		var b: PackedFloat32Array = biases[l]
+		for i in b.size():
+			if stream.chance(rate * 0.5):
+				b[i] += stream.gauss() * sigma
+		biases[l] = b
+
+
+## Neuron-wise crossover.
+##
+## Per-weight crossover is the obvious thing and the wrong thing: two networks
+## that learned independently have no reason to have put the same concept in
+## hidden unit 7, so mixing individual weights splices halves of two unrelated
+## features together and destroys both. A whole neuron - its entire incoming
+## weight vector plus its bias - is the smallest unit that still means
+## something on its own, so that is what gets inherited intact.
+static func crossover(a: NeuralNet, b: NeuralNet, stream: RandomStream) -> NeuralNet:
+	if a == null or b == null or a.layer_sizes != b.layer_sizes:
+		return (a if a != null else b).duplicate_net()
+	var child: NeuralNet = a.duplicate_net()
+	for l in child.weights.size():
+		var fan_in: int = child.layer_sizes[l]
+		var fan_out: int = child.layer_sizes[l + 1]
+		var cw: PackedFloat32Array = child.weights[l]
+		var cb: PackedFloat32Array = child.biases[l]
+		var aw: PackedFloat32Array = a.weights[l]
+		var ab: PackedFloat32Array = a.biases[l]
+		var bw: PackedFloat32Array = b.weights[l]
+		var bb: PackedFloat32Array = b.biases[l]
+		for o in fan_out:
+			var from_a: bool = stream.chance(0.5)
+			var base: int = o * fan_in
+			for i in fan_in:
+				cw[base + i] = aw[base + i] if from_a else bw[base + i]
+			cb[o] = ab[o] if from_a else bb[o]
+		child.weights[l] = cw
+		child.biases[l] = cb
+	child._updates = maxi(a._updates, b._updates)
+	return child
+
+
 ## Deep copy, used when a brain is inherited or cloned for analysis.
 func duplicate_net() -> NeuralNet:
 	var n := NeuralNet.new(1, 1, 1, 1, 1, null)

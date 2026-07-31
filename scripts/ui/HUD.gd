@@ -14,6 +14,7 @@ const CATEGORY_COLORS: Dictionary = {
 	"STEAL": Color(1.00, 0.78, 0.30), "ELIMINATE": Color(1.00, 0.30, 0.30),
 	"WILD": Color(0.94, 0.42, 0.24), "PLAGUE": Color(0.78, 0.34, 0.96),
 	"BRAIN": Color(0.44, 0.78, 0.96), "OUTCOME": Color(1.00, 0.92, 0.60),
+	"ECONOMY": Color(0.98, 0.82, 0.36), "LINEAGE": Color(0.62, 1.00, 0.78),
 }
 
 ## Categories shown by default: everything except the two highest-volume feeds.
@@ -76,8 +77,8 @@ func _ready() -> void:
 	report_close.pressed.connect(func(): report_panel.visible = false)
 	autoscroll_check.toggled.connect(func(v: bool): _autoscroll = v)
 
-	help_label.text = "RMB drag orbit   WASD pan   wheel zoom   LMB select   " \
-		+ "F follow   TAB cycle   SPACE pause   [ ] speed   L headlines   R report"
+	help_label.text = "RMB orbit  WASD pan  wheel zoom  LMB select  F follow  " \
+		+ "TAB cycle  G well  SPACE pause  [ ] speed  L headlines  R report"
 
 
 func bind(game_director: GameDirector, main_node: Node) -> void:
@@ -124,18 +125,24 @@ func _refresh_top() -> void:
 		GameDirector.Phase.EPILOGUE: "epilogue",
 		GameDirector.Phase.DONE: "complete",
 	}
-	var grace: String = "  [GRACE PERIOD - attacks forbidden]" if director.round_index <= 1 \
+	# Round one is not a truce - it is simply the round before the rampagers.
+	var grace: String = "  [NO RAMPAGERS YET]" if director.round_index <= 1 \
 		and director.phase == GameDirector.Phase.ROUND else ""
 	var plague: String = "  [PLAGUE ACTIVE]" if director._plague_fired else ""
-	round_label.text = "ROUND %d / %d%s%s" % [maxi(1, director.round_index),
-		Cfg.round_count, grace, plague]
+	round_label.text = "GEN %d   -   ROUND %d / %d%s%s" % [Lineage.generation,
+		maxi(1, director.round_index), Cfg.round_count, grace, plague]
 	phase_label.text = "%s   |   run %s   |   seed %d" % [
 		String(phase_names.get(director.phase, "?")), Cfg.run_id, Cfg.seed_value]
 
 	timer_bar.value = director.round_progress() * 100.0
-	stats_label.text = "trainers %d/%d    rampagers %d    battles %d    events %d" % [
+	var purse: int = 0
+	for t in director.alive_trainers():
+		purse += t.money
+	stats_label.text = "trainers %d/%d   rampagers %d   battles %d   purse %d   champion %.0f (g%d)   events %d" % [
 		director.alive_trainers().size(), Cfg.trainer_count,
-		director.alive_wilds().size(), director.battles_run, Chronicle.total_written]
+		director.alive_wilds().size(), director.battles_run, purse,
+		Lineage.champion_fitness if Lineage.champion_fitness > -1e11 else 0.0,
+		Lineage.champion_generation, Chronicle.total_written]
 	speed_label.text = "x%.2f" % Cfg.time_scale
 	pause_button.text = "Resume" if _paused else "Pause"
 
@@ -153,8 +160,10 @@ func _on_round_changed(index: int, phase: String) -> void:
 	var text: String = ""
 	match phase:
 		"round":
-			if index == 1:
-				text = "ROUND 1 - GRACE PERIOD"
+			if index == Cfg.leader_plague_round:
+				text = "ROUND %d - THE LEADER IS MARKED" % index
+			elif index == 1:
+				text = "ROUND 1 - NO RAMPAGERS YET"
 			elif index == Cfg.round_count:
 				text = "ROUND %d - FINAL TRIBULATION" % index
 			else:
@@ -195,9 +204,9 @@ func _refresh_roster() -> void:
 		var t: TrainerAgent = e["agent"]
 		var label: String = ""
 		if t.alive:
-			label = "%-14s  %d mon  pw %5d  W%d/L%d  lies %d" % [
-				t.display_name, t.party.size(), int(t.party_power()),
-				t.wins, t.losses, t.lies_told]
+			label = "%-13s %d/%d  pw %5d  $%-5d W%d/L%d" % [
+				t.display_name, t.party.size(), Cfg.party_slots,
+				int(t.party_power()), t.money, t.wins, t.losses]
 		else:
 			label = "%-14s  OUT (r%d)  W%d/L%d" % [t.display_name,
 				t.eliminated_at_round, t.wins, t.losses]
@@ -277,15 +286,25 @@ func _describe_trainer(t: TrainerAgent) -> String:
 		% [t.battles, t.wins, t.losses, t.steals, t.rampagers_felled])
 	lines.append("speech  [color=#f070ad]%d lies[/color], %d truths, %d lies caught, %d messages heard"
 		% [t.lies_told, t.truths_told, t.lies_detected, t.messages_received])
+	lines.append("purse   [color=#fad25c]%d money[/color]  (earned %d, spent %d, gifted %d, received %d)"
+		% [t.money, t.money_earned, t.money_spent, t.money_given, t.money_received])
+	lines.append("well    %d visits, %d sacrifices, %d purchases, %d items used, %d released, %d prizes declined"
+		% [t.well_visits, t.sacrifices, t.purchases, t.items_used, t.releases,
+			t.recruits_declined])
+	if not t.bag.is_empty():
+		var bag_parts: PackedStringArray = []
+		for item_id in t.bag.keys():
+			bag_parts.append("%s x%d" % [ItemCatalog.item_name(String(item_id)),
+				int(t.bag[item_id])])
+		lines.append("bag     [color=#8fd6ff]%s[/color]" % ", ".join(bag_parts))
+	lines.append("lineage [color=#9ef5c6]%s[/color], generation %d, mutation sigma %.4f"
+		% [t.brain.lineage_tag, t.brain.generation, t.brain.mutation_sigma])
 
-	var field: Array = t.battle_party()
-	lines.append("\n[b]PARTY[/b] (power %d, %d owned, %d fielded)" % [
-		int(t.party_power()), t.party.size(), field.size()])
+	lines.append("\n[b]PARTY[/b] (power %d, %d of %d slots)" % [
+		int(t.party_power()), t.party.size(), Cfg.party_slots])
 	if t.party.is_empty():
 		lines.append("  [color=#8a8f9a]empty[/color]")
 	for p in t.party:
-		if not field.has(p):
-			lines.append("  [color=#6b7280]reserve:[/color]")
 		var types: PackedStringArray = []
 		for ty in p.types():
 			types.append(String(ty).capitalize())
@@ -300,8 +319,11 @@ func _describe_trainer(t: TrainerAgent) -> String:
 			"/".join(types), p.bst(), Dex.ability_name(p.ability_id),
 			"  [color=#e05a52][%s][/color]" % p.status.to_upper() if p.status != "" else ""])
 		lines.append("    [color=#9aa0ab]%s[/color]" % ", ".join(moves))
-		lines.append("    [color=#7d8390]nature %s   origin %s   KOs %d[/color]" % [
-			Dex.get_nature(p.nature_id).get("name", p.nature_id), p.origin, p.kos_dealt])
+		lines.append("    [color=#7d8390]nature %s   origin %s   KOs %d   sacrifice value %d[/color]%s" % [
+			Dex.get_nature(p.nature_id).get("name", p.nature_id), p.origin,
+			p.kos_dealt, p.total_true_stats(),
+			"   [color=#fad25c]@%s[/color]" % ItemCatalog.item_name(p.held_item)
+				if p.held_item != "" else ""])
 
 	var b: AgentBrain = t.brain
 	lines.append("\n[b]BRAIN[/b]")
@@ -542,6 +564,32 @@ func show_report(report: Dictionary) -> void:
 	for key in means.keys():
 		mean_parts.append("%s %.2f" % [key, float(means[key])])
 	lines.append("  population mean genome: [color=#9aa0ab]%s[/color]" % "  ".join(mean_parts))
+
+	var econ: Dictionary = report.get("economy", {})
+	lines.append("\n[b]THE WELL[/b]  %s visits, %s sacrifices, %s purchases, %s items used" % [
+		str(econ.get("well_visits", 0)), str(econ.get("sacrifices", 0)),
+		str(econ.get("purchases", 0)), str(econ.get("items_used", 0))])
+	lines.append("  %s earned, %s spent, %s gifted, %s still held; %s Pokemon released, %s prizes declined" % [
+		str(econ.get("money_earned", 0)), str(econ.get("money_spent", 0)),
+		str(econ.get("money_gifted", 0)), str(econ.get("money_held_at_end", 0)),
+		str(econ.get("pokemon_released", 0)), str(econ.get("prizes_declined", 0))])
+
+	var lin: Dictionary = report.get("lineage", {})
+	if not lin.is_empty():
+		var fit: Dictionary = lin.get("fitness", {})
+		var champ: Dictionary = lin.get("champion", {})
+		lines.append("\n[b]GENERATION %s[/b]  best %s, mean %s, %s survivors%s" % [
+			str(lin.get("generation", 0)), str(fit.get("best", 0)),
+			str(fit.get("mean", 0)), str(lin.get("survivors", 0)),
+			"   [color=#9ef5c6]NEW CHAMPION[/color]" if bool(champ.get("new", false)) else ""])
+		lines.append("  next pool: [color=#9aa0ab]%s[/color]" % JSON.stringify(
+			lin.get("composition", {})))
+		var trend: Array = Lineage.trend(14)
+		if trend.size() > 1:
+			var curve: PackedStringArray = []
+			for row in trend:
+				curve.append("g%s:%s" % [str(row["g"]), str(int(float(row["best"])))])
+			lines.append("  best-fitness trend: [color=#6fc3f5]%s[/color]" % "  ".join(curve))
 
 	var notable: Dictionary = report.get("notable", {})
 	var md: Dictionary = notable.get("most_deceptive", {})

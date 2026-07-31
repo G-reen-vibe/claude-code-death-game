@@ -240,6 +240,21 @@ func _live_stat(i: int, key: String, ignore_stages: bool = false) -> int:
 	if not ignore_stages:
 		v *= _stage_mult(int(s.stages.get(key, 0)))
 
+	# Held items bought at the wishing well.
+	match p.held_item:
+		"CHOICEBAND":
+			if key == "atk":
+				v *= 1.5
+		"CHOICESPECS":
+			if key == "spa":
+				v *= 1.5
+		"ASSAULTVEST":
+			if key == "spd":
+				v *= 1.5
+		"EVIOLITE":
+			if (key == "def" or key == "spd") and p.can_still_evolve():
+				v *= 1.5
+
 	var ab: String = p.ability_id
 	match key:
 		"atk":
@@ -390,6 +405,11 @@ func _order_of_action(actions: Array) -> Array:
 			var p: PokemonInstance = sides[i].mon()
 			if p != null and p.ability_id == "PRANKSTER" and String(m.get("category", "")) == "Status":
 				pri[i] += 1
+			# Quick Claw is rolled once per turn, before order is decided.
+			if p != null and p.held_item == "QUICKCLAW" and stream.chance(0.2):
+				pri[i] += 1
+				_say("%s's Quick Claw let it move first." % p.short(), "quick_claw",
+					{"side": i}, Chronicle.STATUS)
 	if pri[0] != pri[1]:
 		return [0, 1] if pri[0] > pri[1] else [1, 0]
 	var sa: int = _live_stat(0, "spe")
@@ -1123,6 +1143,8 @@ func _compute_and_apply(i: int, f: int, mid: String, m: Dictionary, spec: Dictio
 		damage *= 0.5
 	if target.ability_id == "MULTISCALE" and target.hp_fraction() >= 1.0:
 		damage *= 0.5
+	if user.held_item == "LIFEORB":
+		damage *= 1.3
 	damage *= stream.randf_range(0.85, 1.0)
 
 	var final: int = maxi(1, int(damage))
@@ -1131,11 +1153,31 @@ func _compute_and_apply(i: int, f: int, mid: String, m: Dictionary, spec: Dictio
 	if target.ability_id == "STURDY" and target.hp_fraction() >= 1.0 and final >= target.hp:
 		final = target.hp - 1
 		_say("%s endured with Sturdy." % target.short(), "sturdy", {"side": f}, Chronicle.STATUS)
+	if target.held_item == "FOCUSSASH" and target.hp_fraction() >= 1.0 and final >= target.hp:
+		final = target.hp - 1
+		target.held_item = ""
+		_say("%s hung on with its Focus Sash." % target.short(), "focus_sash",
+			{"side": f}, Chronicle.STATUS)
 
 	var descriptor: String = "critical hit" if crit else ""
 	var dealt: int = _deal_damage(i, f, final, descriptor, eff, spec["bypass_sub"])
 	sides[f].last_damage_taken = dealt
 	sides[f].last_damage_category = category.to_lower()
+
+	if dealt > 0 and not user.is_fainted():
+		if user.held_item == "SHELLBELL":
+			var bell: int = user.heal(maxi(1, int(float(dealt) / 8.0)))
+			if bell > 0:
+				_say("%s's Shell Bell restored %d HP." % [user.short(), bell],
+					"shell_bell", {"side": i, "heal": bell}, Chronicle.DAMAGE)
+		if user.held_item == "LIFEORB" and user.ability_id != "MAGICGUARD":
+			var orb: int = maxi(1, int(float(user.max_hp()) / 10.0))
+			user.take_damage(orb)
+			_say("%s was hurt by its Life Orb (%d)." % [user.short(), orb],
+				"life_orb", {"side": i, "damage": orb}, Chronicle.DAMAGE)
+			if user.is_fainted():
+				_handle_faint(i, f)
+				return dealt
 
 	# Contact side effects on the attacker.
 	if spec["contact"] and dealt > 0 and not user.is_fainted():
@@ -1183,6 +1225,15 @@ func _contact_effects(i: int, f: int) -> void:
 	var defender: PokemonInstance = sides[f].mon()
 	if defender == null or attacker == null:
 		return
+	if defender.held_item == "ROCKYHELMET":
+		var helm: int = maxi(1, int(float(attacker.max_hp()) / 6.0))
+		attacker.take_damage(helm)
+		_say("%s was hurt by the Rocky Helmet (%d)." % [attacker.short(), helm],
+			"rocky_helmet", {"side": i, "damage": helm}, Chronicle.DAMAGE)
+		if attacker.is_fainted():
+			_handle_faint(i, f)
+			return
+
 	match defender.ability_id:
 		"STATIC":
 			if stream.chance(0.3):
@@ -1196,7 +1247,7 @@ func _contact_effects(i: int, f: int) -> void:
 		"EFFECTSPORE":
 			if stream.chance(0.3):
 				_apply_status(i, ["poison", "paralysis", "sleep"][stream.randi_range(0, 2)], "Effect Spore")
-		"ROUGHSKIN", "IRONBARBS":
+		"ROUGHSKIN", "IRONBARBS", "_ability_only":
 			var dmg: int = maxi(1, int(float(attacker.max_hp()) / 8.0))
 			attacker.take_damage(dmg)
 			_say("%s was hurt by %s (%d)." % [attacker.short(),
@@ -1585,6 +1636,24 @@ func _end_of_turn() -> void:
 		if p == null or p.is_fainted():
 			continue
 		var magic_guard: bool = p.ability_id == "MAGICGUARD"
+
+		match p.held_item:
+			"LEFTOVERS":
+				var lo: int = p.heal(maxi(1, int(float(p.max_hp()) / 16.0)))
+				if lo > 0:
+					_say("%s restored %d HP with its Leftovers." % [p.short(), lo],
+						"leftovers", {"side": i, "heal": lo}, Chronicle.DAMAGE)
+			"BLACKSLUDGE":
+				if p.types().has("POISON"):
+					p.heal(maxi(1, int(float(p.max_hp()) / 16.0)))
+				elif not magic_guard:
+					var bs: int = maxi(1, int(float(p.max_hp()) / 8.0))
+					p.take_damage(bs)
+					_say("%s was hurt by the Black Sludge (%d)." % [p.short(), bs],
+						"black_sludge", {"side": i, "damage": bs}, Chronicle.DAMAGE)
+					if p.is_fainted():
+						_handle_faint(i, _foe(i))
+						continue
 
 		if bool(s.vol.get("heal_each_turn", false)):
 			var h: int = p.heal(maxi(1, int(float(p.max_hp()) / 16.0)))

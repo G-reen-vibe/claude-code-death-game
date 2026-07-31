@@ -16,6 +16,9 @@ var round_count: int = 10
 var round_seconds: float = 60.0
 ## Seconds of "aftermath" once round 10 ends, before the run is sealed.
 var epilogue_seconds: float = 12.0
+## Hard party cap. Owning a seventh Pokemon is impossible: a full trainer who
+## wins a battle must decide whether the prize is worth releasing someone for.
+var party_slots: int = 6
 
 # ------------------------------------------------------------------- arena
 ## Arena is a square voxel room ARENA_SIZE x ARENA_SIZE tiles.
@@ -40,8 +43,11 @@ var sense_radius: float = 26.0
 var interact_range: float = 5.0
 ## Base movement speed in world units per second.
 var move_speed: float = 6.0
-## Out-of-battle passive healing, fraction of max HP per second.
-var regen_rate: float = 0.018
+## Pokemon do not heal during a round. Damage, status and spent PP all persist
+## until the round ends, which is what makes shop-bought healing worth money.
+var heal_between_rounds: bool = true
+## Fraction of max HP restored at a round boundary (1.0 = full heal).
+var round_end_heal: float = 1.0
 ## Cooldown after any battle before an agent may start another, in seconds.
 var battle_cooldown: float = 6.0
 ## Cooldown between two info exchanges with the same partner.
@@ -52,19 +58,46 @@ var share_cooldown: float = 4.0
 var wild_base_count: int = 2
 var wild_count_growth: float = 1.35
 ## BST band a round-r rampager is drawn from.
-var wild_bst_start: float = 320.0
-var wild_bst_end: float = 690.0
-## Rampagers are levelled relative to the median surviving trainer.
-var wild_level_bonus_start: int = 2
-var wild_level_bonus_end: int = 18
+var wild_bst_start: float = 400.0
+var wild_bst_end: float = 720.0
+## Rampagers are levelled relative to the median surviving trainer, and they
+## are meant to be a genuine threat rather than free experience: perfect IVs,
+## invested EVs, and a level lead that widens sharply as the rounds go on.
+var wild_level_bonus_start: int = 6
+var wild_level_bonus_end: int = 38
+var wild_perfect_ivs: bool = true
+var wild_ev_investment: int = 168
+## Rampagers with no quarry drift toward the well, where the trainers gather.
+var wild_well_attraction: float = 0.45
 var wild_sense_radius: float = 30.0
 var wild_move_speed: float = 7.2
 
-# -------------------------------------------------------------- final plague
-## Fraction of the way through round 10 at which the plague hits.
+# -------------------------------------------------------------- the plagues
+## Round at which the leader is singled out: whoever is ahead loses their
+## highest-statted Pokemon, which turns and hunts them.
+var leader_plague_round: int = 5
+var leader_plague_at: float = 0.35
+## Fraction of the way through the final round at which the full plague hits.
 var plague_at: float = 0.45
-## Chance each party member turns wild when the plague lands.
+## Chance each party member turns wild when the final plague lands.
 var plague_chance: float = 0.34
+
+# ------------------------------------------------------------------ economy
+## The wishing well sits at the centre of the arena. Everything to do with
+## money happens inside this radius - and so does everything else, because the
+## centre is the most dangerous open ground on the map.
+var well_radius: float = 9.0
+## Money granted per point of a sacrificed Pokemon's true stat total.
+var sacrifice_rate: float = 1.0
+## Bonus multiplier for sacrificing a Pokemon you originally owned.
+var sacrifice_loyalty_bonus: float = 1.15
+## Starting purse.
+var start_money: int = 900
+## Largest single gift, as a fraction of the giver's purse.
+var max_gift_fraction: float = 0.6
+## The purse size an agent stops feeling poor at. Drives how hard the basal
+## algorithm pushes toward the well and toward sacrificing.
+var comfortable_purse: int = 2400
 
 # ------------------------------------------------------------------ neural
 var nn_hidden_a: int = 32
@@ -78,6 +111,38 @@ var nn_trace_decay: float = 0.85
 var nn_output_init: float = 0.02
 var nn_exploration: float = 0.16
 var nn_exploration_decay: float = 0.965
+
+# --------------------------------------------------------------- evolution
+## Games are not the unit of work - generations are. A run plays game after
+## game forever, breeding each generation from the last one's survivors.
+var train_forever: bool = true
+## Stop after this many generations (0 = never stop).
+var max_generations: int = 0
+## Copied into the next generation bit-for-bit, as a fraction of the roster.
+var elite_fraction: float = 0.12
+## Fresh random genotypes per generation, to keep the pool from collapsing.
+var immigrant_fraction: float = 0.06
+## Offspring produced by neuron-wise crossover rather than cloning.
+var crossover_fraction: float = 0.55
+## Tournament size for parent selection.
+var tournament_size: int = 4
+## Starting per-weight mutation sigma; each genotype then adapts its own.
+var mutation_sigma: float = 0.035
+var mutation_sigma_min: float = 0.002
+var mutation_sigma_max: float = 0.25
+## Probability a given weight is touched at all when a genotype mutates.
+var mutation_rate: float = 0.18
+## Generations of regression before the archived champion is re-injected.
+var champion_patience: int = 6
+## Inherited exploration is annealed each generation.
+var inherited_exploration_decay: float = 0.97
+## Persist the pool here after every generation so training survives restarts.
+var lineage_path: String = "user://lineage/pool.json"
+## Keep only this many per-generation chronicle files on disk (0 = keep all).
+var keep_generation_logs: int = 6
+## In training mode the highest-volume feeds are muted so a thousand
+## generations do not fill the disk.
+var training_mode: bool = true
 
 # --------------------------------------------------------------- chronicle
 ## Hard cap on in-memory events. Older entries are dropped from the head.
@@ -166,5 +231,11 @@ func as_dict() -> Dictionary:
 			"gene_lr": nn_gene_learning_rate,
 			"discount": nn_discount,
 		},
-		"plague": {"at": plague_at, "chance": plague_chance},
+		"plague": {"at": plague_at, "chance": plague_chance,
+			"leader_round": leader_plague_round},
+		"economy": {"start_money": start_money, "well_radius": well_radius},
+		"evolution": {
+			"elite": elite_fraction, "immigrant": immigrant_fraction,
+			"crossover": crossover_fraction, "sigma": mutation_sigma,
+		},
 	}

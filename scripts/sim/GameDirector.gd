@@ -20,6 +20,7 @@ signal round_changed(index: int, phase: String)
 signal roster_changed()
 signal battle_resolved(result: Dictionary)
 signal run_finished(report: Dictionary)
+signal generation_started(index: int)
 
 enum Phase { BOOT, ROUND, INTERMISSION, EPILOGUE, DONE }
 
@@ -38,6 +39,7 @@ var elapsed: float = 0.0
 var battles_run: int = 0
 var _next_wild_id: int = WILD_ID_BASE
 var _plague_fired: bool = false
+var _leader_plague_fired: bool = false
 var _stream: RandomStream
 var _decision_accumulator: float = 0.0
 var _step_accumulator: float = 0.0
@@ -53,8 +55,27 @@ func _ready() -> void:
 
 
 # --------------------------------------------------------------------- setup
+## Begin the whole training run. Called once; every subsequent game is started
+## by _start_next_generation().
 func start_run() -> void:
+	if Cfg.training_mode:
+		# A thousand generations of per-decision movement logs would bury the
+		# disk. The headline record stays complete; the firehose is silenced.
+		for c in [Chronicle.MOVE, Chronicle.SENSE, Chronicle.TURN, Chronicle.DAMAGE]:
+			Chronicle.set_muted(c, true)
+	_begin_game()
+
+
+func _begin_game() -> void:
+	# Order matters: Rng.reset() derives a default run id from the seed, so the
+	# generation-qualified name has to be applied after it.
+	Rng.reset(Lineage.seed_for_generation(Lineage.generation))
+	Cfg.run_id = "run_%d_g%04d" % [Lineage.master_seed, Lineage.generation]
 	Chronicle.begin_run()
+	Chronicle.write(Chronicle.LINEAGE, "game_begin",
+		"Generation %d begins (pool of %d inherited genotypes, champion fitness %.1f)." % [
+			Lineage.generation, Lineage.pool.size(), Lineage.champion_fitness],
+		Lineage.summary())
 	Chronicle.phase = "worldgen"
 	_stream = Rng.named("director")
 
@@ -69,7 +90,16 @@ func start_run() -> void:
 	round_index = 0
 	round_timer = 1.5
 	round_length = Cfg.round_seconds
+	battles_run = 0
+	elapsed = 0.0
+	_plague_fired = false
+	_leader_plague_fired = false
+	_next_wild_id = WILD_ID_BASE
+	_decision_cursor = 0
+	_decision_accumulator = 0.0
+	_step_accumulator = 0.0
 	set_process(true)
+	generation_started.emit(Lineage.generation)
 	roster_changed.emit()
 
 
@@ -92,6 +122,15 @@ func _spawn_trainers() -> void:
 		agent.name = "Trainer_%03d" % i
 		add_child(agent)
 		agent.setup(i, TrainerAgent.generate_name(i, rng), party, world, self, rng.fork(i * 31 + 5))
+
+		# Inherit a brain from the previous generation. An empty genotype - the
+		# whole pool in generation zero, and the immigrant slots after that -
+		# leaves the freshly randomised brain in place.
+		var inherited: Dictionary = Lineage.genotype_for(i)
+		if not inherited.is_empty():
+			if not agent.brain.load_genotype(inherited):
+				push_warning("Lineage: genotype %d rejected; using a fresh brain." % i)
+		agent.brain.generation = Lineage.generation
 		agent.global_position = world.random_spawn_away_from(rng, placed, 6.0)
 		placed.append(agent.global_position)
 		trainers.append(agent)
@@ -108,6 +147,9 @@ func _spawn_trainers() -> void:
 				"position": [snappedf(agent.global_position.x, 0.1),
 					snappedf(agent.global_position.z, 0.1)],
 				"genes": agent.brain.genome.as_dict(),
+				"money": agent.money,
+				"lineage": agent.brain.lineage_tag,
+				"generation": agent.brain.generation,
 			}, [i])
 
 	Chronicle.write(Chronicle.WORLD, "roster",
@@ -149,6 +191,7 @@ func _advance(delta: float) -> void:
 		Phase.ROUND:
 			round_timer -= delta
 			_run_decisions(delta)
+			_check_leader_plague()
 			_check_plague()
 			if round_timer <= 0.0:
 				_end_round()
@@ -186,7 +229,7 @@ func _begin_round(index: int) -> void:
 	var grace: bool = index == 1
 	var headline: String = ""
 	if grace:
-		headline = "Round 1 begins: a grace period. No trainer may attack, but everything else is permitted."
+		headline = "Round 1 begins. No rampagers yet - but nothing is forbidden, and the well is already open."
 	elif index == Cfg.round_count:
 		headline = "Round %d begins: the final tribulation." % index
 	else:
@@ -208,6 +251,25 @@ func _begin_round(index: int) -> void:
 
 func _end_round() -> void:
 	var survivors: Array = alive_trainers()
+
+	# Nothing has healed for the whole round. Everything that is still standing
+	# is patched up now - which is why a Hyper Potion mid-round is worth what it
+	# costs, and why the last minutes of a round are the dangerous ones.
+	if Cfg.heal_between_rounds:
+		var restored: int = 0
+		for t in survivors:
+			for p in t.party:
+				p.restore_between_rounds(Cfg.round_end_heal)
+				restored += 1
+		for w in alive_wilds():
+			if w.mon != null:
+				w.mon.restore_between_rounds(Cfg.round_end_heal)
+		Chronicle.write(Chronicle.ROUND, "recovery",
+			"The round ends and %d Pokemon recover; %d rampagers are made whole too." % [
+				restored, alive_wilds().size()],
+			{"round": round_index, "pokemon": restored,
+				"rampagers": alive_wilds().size()})
+
 	for t in survivors:
 		t.rounds_survived += 1
 		t.brain.reward(0.45, "survived_round_%d" % round_index, {"round": round_index})
@@ -256,6 +318,7 @@ func _spawn_wave(index: int) -> void:
 	for i in count:
 		var sid: String = Dex.random_species_near_bst(rng, bst_target, 40.0)
 		var mon: PokemonInstance = PokemonInstance.create(sid, level, rng, "wild")
+		_empower_rampager(mon)
 		var agent := WildAgent.new()
 		agent.name = "Rampager_%d" % _next_wild_id
 		add_child(agent)
@@ -280,6 +343,29 @@ func _spawn_wave(index: int) -> void:
 	roster_changed.emit()
 
 
+## A rampager is not a wild encounter, it is a boss. Perfect IVs, a heavy EV
+## spread across its two best stats, and a level lead that widens every round.
+func _empower_rampager(mon: PokemonInstance) -> void:
+	if Cfg.wild_perfect_ivs:
+		for k in PokemonInstance.STAT_KEYS:
+			mon.ivs[k] = 31
+	if Cfg.wild_ev_investment > 0:
+		var base: Dictionary = Dex.get_species(mon.species_id).get("base", {})
+		var ranked: Array = []
+		for k in PokemonInstance.STAT_KEYS:
+			ranked.append([int(base.get(k, 50)), String(k)])
+		ranked.sort_custom(func(a, b): return int(a[0]) > int(b[0]))
+		var budget: int = Cfg.wild_ev_investment
+		for entry in ranked:
+			if budget <= 0:
+				break
+			var give: int = mini(252, budget)
+			mon.evs[String(entry[1])] = give
+			budget -= give
+	mon.recalculate_stats()
+	mon.hp = mon.max_hp()
+
+
 func _median_trainer_level() -> int:
 	var levels: Array = []
 	for t in alive_trainers():
@@ -291,6 +377,56 @@ func _median_trainer_level() -> int:
 
 
 # -------------------------------------------------------------------- plague
+## Being in front is not free. Partway through round five, whoever is leading
+## loses their single best Pokemon - and it comes back for them.
+func _check_leader_plague() -> void:
+	if _leader_plague_fired or round_index != Cfg.leader_plague_round:
+		return
+	if round_progress() < Cfg.leader_plague_at:
+		return
+	_leader_plague_fired = true
+
+	var leader: TrainerAgent = null
+	var best_score: float = -1.0
+	for t in alive_trainers():
+		var score: float = t.party_power() + 40.0 * float(t.wins) + 25.0 * float(t.steals)
+		if score > best_score:
+			best_score = score
+			leader = t
+	if leader == null or leader.party.is_empty():
+		return
+
+	var prize: PokemonInstance = null
+	for p in leader.party:
+		if prize == null or p.total_true_stats() > prize.total_true_stats():
+			prize = p
+	if prize == null:
+		return
+
+	leader.party.erase(prize)
+	leader.pokemon_lost += 1
+	var rng: RandomStream = Rng.named("leader_plague")
+	var beast: WildAgent = _release_plague_beast(prize, leader, rng)
+	if beast != null:
+		beast.set_initial_target(leader)
+
+	Chronicle.write(Chronicle.PLAGUE, "leader",
+		"The round %d plague marks the leader: %s's %s (stat total %d) turns and hunts them." % [
+			round_index, leader.display_name, Dex.species_name(prize.species_id),
+			prize.total_true_stats()],
+		{
+			"round": round_index, "leader": leader.id, "leader_name": leader.display_name,
+			"leader_score": snappedf(best_score, 0.1),
+			"species": prize.species_id, "level": prize.level,
+			"stat_total": prize.total_true_stats(),
+			"party_now": leader.party.size(),
+		}, [leader.id])
+	leader.brain.reward(-1.1, "leader_plague", {"round": round_index})
+	if leader.party.is_empty():
+		leader.eliminate(round_index, -1, "the leader's plague took their last Pokemon")
+	roster_changed.emit()
+
+
 func _check_plague() -> void:
 	if _plague_fired or round_index < Cfg.round_count:
 		return
@@ -318,7 +454,9 @@ func _check_plague() -> void:
 			doomed.remove_at(doomed.size() - 1)
 		for p in doomed:
 			t.lose_pokemon(p)
-			_release_plague_beast(p, t, rng)
+			var beast: WildAgent = _release_plague_beast(p, t, rng)
+			if beast != null:
+				beast.set_initial_target(t)
 			turned += 1
 			casualties.append({"trainer": t.id, "pokemon": p.species_id, "uid": p.uid})
 			Chronicle.write(Chronicle.PLAGUE, "turned",
@@ -338,9 +476,10 @@ func _check_plague() -> void:
 	roster_changed.emit()
 
 
-func _release_plague_beast(mon: PokemonInstance, former: TrainerAgent, rng: RandomStream) -> void:
+func _release_plague_beast(mon: PokemonInstance, former: TrainerAgent, rng: RandomStream) -> WildAgent:
 	mon.hp = mon.max_hp()
 	mon.status = ""
+	mon.held_item = ""
 	var agent := WildAgent.new()
 	agent.name = "Plagued_%d" % _next_wild_id
 	add_child(agent)
@@ -351,6 +490,7 @@ func _release_plague_beast(mon: PokemonInstance, former: TrainerAgent, rng: Rand
 	agent.global_position = world.clamp_to_arena(agent.global_position)
 	wilds.append(agent)
 	_next_wild_id += 1
+	return agent
 
 
 # ----------------------------------------------------------------- decisions
@@ -489,14 +629,16 @@ func _ground_truth(subject: int, predicate: String):
 	if subject < 0:
 		# Facts about the arena itself.
 		match predicate:
-			BeliefStore.LANDMARK_SPIRE:
-				return world.world_center() if world != null else null
+			BeliefStore.LANDMARK_SPIRE, BeliefStore.LANDMARK_WELL:
+				return world.well_position() if world != null else null
 			BeliefStore.LANDMARK_WATER:
 				return null  # any of many pools; unverifiable, so never a "lie"
 		return null
 	var t: TrainerAgent = trainer_by_id(subject)
 	if t != null:
 		return t.self_truth(predicate)
+	if predicate == BeliefStore.MONEY:
+		return null
 	var w: WildAgent = wild_by_id(subject)
 	if w != null:
 		match predicate:
@@ -559,8 +701,6 @@ func request_battle(attacker, defender) -> bool:
 		return false
 	if _busy.has(attacker.id) or _busy.has(defender.id):
 		return false
-	if round_index <= 1 and attacker is TrainerAgent and defender is TrainerAgent:
-		return false  # grace period
 	if attacker.global_position.distance_to(defender.global_position) > Cfg.interact_range * 1.6:
 		return false
 
@@ -626,13 +766,15 @@ func _apply_spoils(victor, loser, result: Dictionary) -> void:
 		if beast != null:
 			beast.hp = maxi(1, int(float(beast.max_hp()) * 0.5))
 			beast.status = ""
-			victor.gain_pokemon(beast, "wild")
 			victor.rampagers_felled += 1
-			Chronicle.write(Chronicle.STEAL, "recruited",
-				"%s subdued %s and added it to their party (BST %d, Lv%d)." % [
-					victor.display_name, loser.display_name, beast.bst(), beast.level],
+			var taken: bool = victor.offer_pokemon(beast, "wild")
+			Chronicle.write(Chronicle.STEAL, "recruited" if taken else "recruit_declined",
+				"%s subdued %s and %s (BST %d, Lv%d)." % [
+					victor.display_name, loser.display_name,
+					"added it to their party" if taken else "left it where it fell",
+					beast.bst(), beast.level],
 				{"victor": victor.id, "rampager": loser.id, "species": beast.species_id,
-					"bst": beast.bst(), "level": beast.level,
+					"bst": beast.bst(), "level": beast.level, "taken": taken,
 					"party_size_now": victor.party.size()}, [victor.id, loser.id])
 		_reward(victor, 1.35, "felled_rampager",
 			{"rampager": loser.id, "bst": beast.bst() if beast != null else 0})
@@ -657,10 +799,19 @@ func _apply_spoils(victor, loser, result: Dictionary) -> void:
 		return
 
 	if victor is TrainerAgent and loser is TrainerAgent:
+		var claimed: bool = false
 		if prize != null:
 			loser.lose_pokemon(prize)
-			victor.gain_pokemon(prize, "stolen")
-			Chronicle.write(Chronicle.STEAL, "stolen",
+			claimed = victor.offer_pokemon(prize, "stolen")
+			if not claimed:
+				# A full party that will not make room lets the prize go. The
+				# loser does not get it back - it simply leaves the game.
+				Chronicle.write(Chronicle.PARTY, "prize_forfeited",
+					"%s takes nothing from %s: their party is full." % [
+						victor.display_name, loser.display_name],
+					{"victor": victor.id, "loser": loser.id,
+						"species": prize.species_id}, [victor.id, loser.id])
+			Chronicle.write(Chronicle.STEAL, "stolen" if claimed else "stolen_and_released",
 				"%s claimed %s's %s (Lv%d, BST %d) as the spoils of battle #%d." % [
 					victor.display_name, loser.display_name,
 					Dex.species_name(prize.species_id), prize.level, prize.bst(),
@@ -795,6 +946,53 @@ func _finish() -> void:
 	Chronicle.seal(_report)
 	run_finished.emit(_report)
 
+	# --- and on to the next generation -----------------------------------
+	var entries: Array = []
+	for t in trainers:
+		entries.append({"record": t.record(), "genotype": t.brain.to_genotype()})
+	var gen_summary: Dictionary = Lineage.advance_generation(entries, Cfg.trainer_count, {
+		"battles": battles_run,
+		"rampagers": wilds.size(),
+		"sim_time": snappedf(elapsed, 0.1),
+		"deception": _report.get("deception", {}),
+		"economy": _report.get("economy", {}),
+	})
+	_report["lineage"] = gen_summary
+
+	var keep_going: bool = Cfg.train_forever and (Cfg.max_generations <= 0
+		or Lineage.generation < Cfg.max_generations)
+	if not keep_going:
+		Chronicle.write(Chronicle.LINEAGE, "training_complete",
+			"Training stopped after %d generations." % Lineage.generation,
+			Lineage.summary())
+		return
+	# Deferred so the teardown does not run inside this frame's signal chain.
+	call_deferred("_start_next_generation")
+
+
+## Tear the arena down and build the next one. Everything that carries forward
+## does so through the Lineage pool; every node, every Pokemon and every belief
+## from the last game is destroyed here.
+func _start_next_generation() -> void:
+	for t in trainers:
+		if is_instance_valid(t):
+			remove_child(t)
+			t.queue_free()
+	for w in wilds:
+		if is_instance_valid(w):
+			remove_child(w)
+			w.queue_free()
+	trainers.clear()
+	wilds.clear()
+	_busy.clear()
+	if world != null and is_instance_valid(world):
+		remove_child(world)
+		world.queue_free()
+		world = null
+	_report = {}
+	_begin_game()
+	generation_started.emit(Lineage.generation)
+
 
 func _build_report(survivors: Array, standings: Array) -> Dictionary:
 	var total_drift: float = 0.0
@@ -843,6 +1041,7 @@ func _build_report(survivors: Array, standings: Array) -> Dictionary:
 		"rampagers_alive": alive_wilds().size(),
 		"sim_time": snappedf(elapsed, 0.1),
 		"deception": {"lies_told": lies, "truths_told": truths, "lies_caught": caught},
+		"economy": _economy_totals(),
 		"learning": {
 			"total_decisions": decisions,
 			"total_nn_updates": nn_updates,
@@ -852,8 +1051,60 @@ func _build_report(survivors: Array, standings: Array) -> Dictionary:
 			"population_mean_genes": mean_genes,
 		},
 		"notable": {"most_deceptive": most_deceptive, "most_victorious": most_lethal},
+		"actions": _action_totals(),
 		"standings": standings,
 		"chronicle": Chronicle.summary(),
+	}
+
+
+## Aggregate action histogram across the roster. The single most useful number
+## for telling whether a rule change actually reached the agents' behaviour.
+func _action_totals() -> Dictionary:
+	var totals: Dictionary = {}
+	for name in AgentBrain.ACTION_NAMES:
+		totals[name] = 0
+	for t in trainers:
+		var h: Dictionary = t.brain.action_histogram()
+		for k in h.keys():
+			totals[k] = int(totals.get(k, 0)) + int(h[k])
+	return totals
+
+
+func _economy_totals() -> Dictionary:
+	var earned: int = 0
+	var spent: int = 0
+	var given: int = 0
+	var sacrifices: int = 0
+	var purchases: int = 0
+	var items_used: int = 0
+	var releases: int = 0
+	var declined: int = 0
+	var held: int = 0
+	var purse: int = 0
+	var visits: int = 0
+	var ticks: int = 0
+	for t in trainers:
+		visits += t.well_visits
+		ticks += t.well_ticks
+		earned += t.money_earned
+		spent += t.money_spent
+		given += t.money_given
+		sacrifices += t.sacrifices
+		purchases += t.purchases
+		items_used += t.items_used
+		releases += t.releases
+		declined += t.recruits_declined
+		purse += t.money
+		for p in t.party:
+			if p.held_item != "":
+				held += 1
+	return {
+		"money_earned": earned, "money_spent": spent, "money_gifted": given,
+		"money_held_at_end": purse,
+		"sacrifices": sacrifices, "purchases": purchases,
+		"items_used": items_used, "held_items_equipped": held,
+		"pokemon_released": releases, "prizes_declined": declined,
+		"well_visits": visits, "well_ticks": ticks,
 	}
 
 

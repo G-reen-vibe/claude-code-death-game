@@ -34,18 +34,20 @@ const STEAL := "STEAL"          ## the victor takes a Pokemon
 const ELIMINATE := "ELIMINATE"  ## a trainer left the game
 const WILD := "WILD"            ## rampager behaviour
 const PLAGUE := "PLAGUE"        ## round-ten tribulation
+const ECONOMY := "ECONOMY"      ## the wishing well: sacrifices, purchases, gifts
+const LINEAGE := "LINEAGE"      ## generations, breeding, fitness, champions
 const BRAIN := "BRAIN"          ## neural updates, gene drift, reward signals
 const OUTCOME := "OUTCOME"      ## survivals, victories, final standings
 
 const ALL_CATEGORIES: PackedStringArray = [
 	WORLD, ROUND, SPAWN, PARTY, MOVE, SENSE, MEMORY, SHARE, DECEIT, TRUST,
 	BATTLE, TURN, DAMAGE, STATUS, FAINT, GROWTH, STEAL, ELIMINATE, WILD,
-	PLAGUE, BRAIN, OUTCOME,
+	PLAGUE, ECONOMY, LINEAGE, BRAIN, OUTCOME,
 ]
 
 ## Categories worth surfacing in the always-on headline feed.
 const HEADLINE_CATEGORIES: PackedStringArray = [
-	WORLD, ROUND, BATTLE, STEAL, ELIMINATE, PLAGUE, OUTCOME, DECEIT,
+	WORLD, ROUND, BATTLE, STEAL, ELIMINATE, PLAGUE, OUTCOME, DECEIT, LINEAGE,
 ]
 
 # ------------------------------------------------------------------- state
@@ -86,6 +88,8 @@ func begin_run() -> void:
 		counts[c] = 0
 	_open_file()
 	write(WORLD, "run_begin", "Run %s begins." % Cfg.run_id, Cfg.as_dict())
+	for c in _muted.keys():
+		write(WORLD, "muted", "Category %s is muted for this run." % c, {"category": c})
 
 
 func _open_file() -> void:
@@ -94,9 +98,30 @@ func _open_file() -> void:
 		return
 	DirAccess.make_dir_recursive_absolute("user://logs")
 	_file_path = "user://logs/%s.jsonl" % Cfg.run_id
+	_prune_old_logs()
 	_file = FileAccess.open(_file_path, FileAccess.WRITE)
 	if _file == null:
 		push_warning("Chronicle: could not open %s (%s)" % [_file_path, FileAccess.get_open_error()])
+
+
+## Training runs forever, so old per-generation chronicles are rotated out.
+## Only the most recent Cfg.keep_generation_logs files survive; the compact
+## lineage record in user://lineage/ is the permanent history.
+func _prune_old_logs() -> void:
+	if Cfg.keep_generation_logs <= 0:
+		return
+	var dir := DirAccess.open("user://logs")
+	if dir == null:
+		return
+	var files: Array[String] = []
+	for f in dir.get_files():
+		if f.ends_with(".jsonl"):
+			files.append(f)
+	if files.size() <= Cfg.keep_generation_logs:
+		return
+	files.sort()
+	for i in range(files.size() - Cfg.keep_generation_logs):
+		dir.remove(files[i])
 
 
 func _close_file() -> void:

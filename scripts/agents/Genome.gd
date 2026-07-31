@@ -38,9 +38,14 @@ const NAMES: PackedStringArray = [
 	"switch_readiness",  ## in-battle switching
 	"trust_decay",       ## how fast reputations fade back to neutral
 	"grudge_weight",     ## how long a betrayal is remembered
+	"avarice",           ## pull toward money and toward wealthy agents
+	"thrift",            ## hoard rather than spend at the well
+	"attachment",        ## reluctance to release or sacrifice a Pokemon
+	"generosity",        ## willingness to hand money to others
+	"materialism",       ## taste for held items over consumables
 ]
 
-const COUNT: int = 20
+const COUNT: int = 25
 
 var values: PackedFloat32Array = PackedFloat32Array()
 ## Cumulative drift per gene since spawn, for the inspector.
@@ -120,4 +125,41 @@ func duplicate_genome() -> Genome:
 	var g := Genome.new(null)
 	g.values = values.duplicate()
 	g.drift = drift.duplicate()
+	return g
+
+
+# ------------------------------------------------------------- inheritance
+## Uniform crossover. Genes are semantically aligned across every agent - gene
+## 3 is always honesty - so unlike neural weights they can safely be mixed one
+## at a time without destroying meaning.
+static func crossover(a: Genome, b: Genome, stream: RandomStream) -> Genome:
+	var child := Genome.new(null)
+	child.values.resize(COUNT)
+	child.drift.resize(COUNT)
+	for i in COUNT:
+		child.values[i] = a.values[i] if stream.chance(0.5) else b.values[i]
+		child.drift[i] = 0.0
+	return child
+
+
+func mutate(sigma: float, rate: float, stream: RandomStream) -> void:
+	for i in COUNT:
+		if stream.chance(rate):
+			values[i] = clampf(values[i] + stream.gauss() * sigma, 0.02, 0.98)
+
+
+func to_array() -> Array:
+	var out: Array = []
+	for v in values:
+		out.append(snappedf(v, 0.0001))
+	return out
+
+
+static func from_array(data: Array) -> Genome:
+	var g := Genome.new(null)
+	g.values.resize(COUNT)
+	g.drift.resize(COUNT)
+	for i in COUNT:
+		g.values[i] = clampf(float(data[i]) if i < data.size() else 0.5, 0.0, 1.0)
+		g.drift[i] = 0.0
 	return g

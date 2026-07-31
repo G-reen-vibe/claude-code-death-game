@@ -59,6 +59,12 @@ func setup(agent_id: int, pokemon: PokemonInstance, voxel_world: VoxelWorld,
 	_wander_dir = Vector3(rng.randf_range(-1.0, 1.0), 0.0, rng.randf_range(-1.0, 1.0)).normalized()
 
 
+## Plague beasts come for the trainer they were taken from.
+func set_initial_target(node: Node3D) -> void:
+	_target = node
+	_target_id = int(node.id) if node != null and "id" in node else -1
+
+
 func mark_plague(previous_owner: int) -> void:
 	from_plague = true
 	former_owner = previous_owner
@@ -97,6 +103,19 @@ func is_available() -> bool:
 	return alive and not in_battle and mon != null and not mon.is_fainted()
 
 
+## Move if we can, and if the direct line is blocked by a step too tall, slide
+## along it instead of pressing into it forever.
+func _try_step(from: Vector3, dir: Vector3, speed: float, delta: float) -> Vector3:
+	var options: Array = [dir,
+		dir.rotated(Vector3.UP, PI * 0.33), dir.rotated(Vector3.UP, -PI * 0.33),
+		dir.rotated(Vector3.UP, PI * 0.6), dir.rotated(Vector3.UP, -PI * 0.6)]
+	for candidate in options:
+		var next: Vector3 = world.clamp_to_arena(from + candidate.normalized() * speed * delta)
+		if world.ground_height(next.x, next.z) - from.y <= 1.6:
+			return next
+	return from
+
+
 # ------------------------------------------------------------------ behaviour
 ## Advanced by GameDirector on the fixed simulation clock.
 func advance(delta: float) -> void:
@@ -114,17 +133,23 @@ func advance(delta: float) -> void:
 			_wander_timer = stream.randf_range(1.2, 3.0)
 			_wander_dir = _wander_dir.rotated(Vector3.UP, stream.randf_range(-1.6, 1.6)).normalized()
 		dir = _wander_dir
+		# With nothing to chase, a rampager drifts toward the well - which is
+		# exactly where the trainers have to go to spend anything.
+		if Cfg.wild_well_attraction > 0.0:
+			var to_well: Vector3 = world.well_position() - global_position
+			to_well.y = 0.0
+			if to_well.length() > 4.0:
+				dir = (dir + to_well.normalized() * Cfg.wild_well_attraction).normalized()
 
 	if dir.length_squared() > 0.0001:
 		dir = dir.normalized()
 		var speed: float = Cfg.wild_move_speed
 		if world.is_water_at(global_position.x, global_position.z):
 			speed *= 0.6
-		var next: Vector3 = world.clamp_to_arena(global_position + dir * speed * delta)
-		if world.ground_height(next.x, next.z) - global_position.y <= 1.6:
-			global_position = next
-		else:
+		var next: Vector3 = _try_step(global_position, dir, speed, delta)
+		if next.is_equal_approx(global_position):
 			_wander_dir = _wander_dir.rotated(Vector3.UP, PI * 0.6)
+		global_position = next
 
 	global_position.y = lerpf(global_position.y,
 		world.ground_height(global_position.x, global_position.z), clampf(delta * 9.0, 0.0, 1.0))
@@ -136,11 +161,6 @@ func advance(delta: float) -> void:
 func decision_tick(neighbours: Array, _round_info: Dictionary, delta: float) -> void:
 	if not alive or in_battle:
 		return
-	if mon != null and mon.hp < mon.max_hp():
-		# Rampagers recover between fights, which is what makes later rounds
-		# genuinely attritional rather than a queue of free experience.
-		mon.regenerate(Cfg.regen_rate * 0.8 * delta)
-
 	var best: Dictionary = {}
 	var best_dist: float = 1e9
 	for n in neighbours:

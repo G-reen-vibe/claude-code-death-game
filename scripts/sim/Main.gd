@@ -10,7 +10,11 @@ extends Node3D
 ##   --speed=F           initial time scale
 ##   --arena=N           arena edge in tiles
 ##   --quiet             suppress the movement and sense feeds
-##   --selftest          run headless, print the report as JSON, and quit
+##   --generations=N     stop after N generations (0 = never stop)
+##   --no-train          play a single game instead of training forever
+##   --fresh             ignore any saved lineage pool and start from scratch
+##   --verbose           keep the high-volume log feeds on during training
+##   --selftest          run headless, print a report per generation, and quit
 ##   --shot=N[:path]     render N frames, save a PNG, and quit (visual check)
 
 @onready var director: GameDirector = $Simulation
@@ -24,6 +28,8 @@ var _finished: bool = false
 var _cycle_index: int = 0
 var _shot_frames: int = -1
 var _shot_path: String = "user://shot.png"
+var _fresh_start: bool = false
+var _verbose_report: bool = false
 
 
 func _ready() -> void:
@@ -34,9 +40,15 @@ func _ready() -> void:
 
 	director.run_finished.connect(_on_run_finished)
 	director.battle_resolved.connect(_on_battle_resolved)
+	Lineage.generation_completed.connect(_on_generation_completed)
 
 	if hud.has_method("bind"):
 		hud.bind(director, self)
+
+	# Resume a previous training run unless told otherwise. This is what makes
+	# "run forever" survive the process being killed.
+	if not _fresh_start:
+		Lineage.load_pool()
 
 	director.start_run()
 	rig.configure_for_world(director.world)
@@ -49,6 +61,9 @@ func _ready() -> void:
 			Dex.species_ids.size(), Dex.moves.size(),
 			str(Dex.effect_coverage()["percent"])])
 		print("[selftest] arena: %s" % JSON.stringify(director.world.stats()))
+		print("[selftest] training: forever=%s max_generations=%d resumed=%s" % [
+			str(Cfg.train_forever), Cfg.max_generations,
+			str(Lineage.summary()["resumed_from_disk"])])
 
 
 
@@ -64,6 +79,17 @@ func _apply_cmdline() -> void:
 		elif arg == "--quiet":
 			Cfg.log_movement = false
 			Cfg.log_battle_turns = false
+		elif arg == "--no-train":
+			Cfg.train_forever = false
+			Cfg.max_generations = 1
+		elif arg == "--checksums":
+			Lineage._debug_checksums = true
+		elif arg == "--fresh":
+			_fresh_start = true
+		elif arg == "--verbose":
+			Cfg.training_mode = false
+		elif arg.begins_with("--generations="):
+			Cfg.max_generations = maxi(0, arg.substr(14).to_int())
 		elif arg.begins_with("--seed="):
 			seed_value = arg.substr(7).to_int()
 		elif arg.begins_with("--trainers="):
@@ -84,6 +110,10 @@ func _apply_cmdline() -> void:
 				_shot_path = String(bits[1])
 	if seed_value != 0:
 		Rng.reset(seed_value)
+	# The master seed anchors the whole training run: generation g plays the
+	# arena given by seed_for_generation(g), so a thousand-generation run is
+	# reproducible from this one number.
+	Lineage.set_master_seed(Cfg.seed_value)
 
 
 func _process(_delta: float) -> void:
@@ -126,13 +156,42 @@ func _on_run_finished(report: Dictionary) -> void:
 	_finished = true
 	if not selftest:
 		return
-	print("[selftest] ---- REPORT ----")
-	print(JSON.stringify(_trim_report(report), "  "))
-	print("[selftest] chronicle: %s (%d events, %d dropped)" % [
-		Chronicle.log_file_path(), Chronicle.total_written, Chronicle.dropped])
-	print("[selftest] events by category: %s" % JSON.stringify(Chronicle.counts))
-	print("[selftest] OK")
-	get_tree().quit(0)
+	var econ: Dictionary = report.get("economy", {})
+	print("[game] g%d survivors=%s/%s battles=%s | sacrifices=%s purchases=%s items=%s gifted=%s | released=%s declined=%s | events=%d" % [
+		Lineage.generation, str(report.get("survivors", 0)), str(report.get("trainers", 0)),
+		str(report.get("battles", 0)), str(econ.get("sacrifices", 0)),
+		str(econ.get("purchases", 0)), str(econ.get("items_used", 0)),
+		str(econ.get("money_gifted", 0)), str(econ.get("pokemon_released", 0)),
+		str(econ.get("prizes_declined", 0)), Chronicle.total_written])
+	print("       well: %s visits, %s ticks spent there" % [
+		str(econ.get("well_visits", 0)), str(econ.get("well_ticks", 0))])
+	print("       actions: %s" % JSON.stringify(report.get("actions", {})))
+	if _verbose_report:
+		print(JSON.stringify(_trim_report(report), "  "))
+
+
+func _on_generation_completed(summary: Dictionary) -> void:
+	if not selftest:
+		return
+	var fit: Dictionary = summary.get("fitness", {})
+	var champ: Dictionary = summary.get("champion", {})
+	print("[gen ] %3d  best=%8.1f  mean=%8.1f  survivors=%2s  champion=%8.1f%s  mix=%s" % [
+		int(summary.get("generation", 0)), float(fit.get("best", 0.0)),
+		float(fit.get("mean", 0.0)), str(summary.get("survivors", 0)),
+		float(champ.get("fitness", 0.0)),
+		"  *NEW*" if bool(champ.get("new", false)) else "       ",
+		JSON.stringify(summary.get("composition", {}))])
+
+	var target: int = Cfg.max_generations
+	if target > 0 and Lineage.generation >= target:
+		print("[selftest] ---- FINAL REPORT ----")
+		print(JSON.stringify(_trim_report(director.report()), "  "))
+		print("[selftest] lineage: %s" % JSON.stringify(Lineage.summary()))
+		print("[selftest] chronicle: %s (%d events this generation)" % [
+			Chronicle.log_file_path(), Chronicle.total_written])
+		print("[selftest] events by category: %s" % JSON.stringify(Chronicle.counts))
+		print("[selftest] OK")
+		get_tree().quit(0)
 
 
 func _trim_report(report: Dictionary) -> Dictionary:
@@ -185,6 +244,11 @@ func _unhandled_input(event: InputEvent) -> void:
 				focus_entity(hud.selected_id())
 		KEY_C:
 			rig.clear_follow()
+		KEY_G:
+			# Jump the camera to the wishing well, where the money is.
+			if director.world != null:
+				rig.clear_follow()
+				rig.target_focus = director.world.well_position()
 		KEY_TAB:
 			_cycle_selection()
 		KEY_L:

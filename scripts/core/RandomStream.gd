@@ -72,11 +72,19 @@ func randf_range(a: float, b: float) -> float:
 	return a + (b - a) * _unit()
 
 
-## Uniform int in [a, b] inclusive.
-func randi_range(a: int, b: int) -> int:
+## Uniform int in [a, b] inclusive. Internal callers must use _int_range() for
+## the same reason they must use _unit(): an unqualified `randi_range()` inside
+## this class binds to GDScript's *global* builtin, which draws from the
+## engine's unseeded generator. That is how shuffle() silently stopped using
+## this stream at all.
+func _int_range(a: int, b: int) -> int:
 	if b <= a:
 		return a
 	return a + int(next_u32() % (b - a + 1))
+
+
+func randi_range(a: int, b: int) -> int:
+	return _int_range(a, b)
 
 
 ## True with probability `p`.
@@ -86,13 +94,13 @@ func chance(p: float) -> bool:
 
 ## Roll an N-sided die, 1..n. Mirrors Essentials' 1..100 accuracy rolls.
 func die(n: int) -> int:
-	return randi_range(1, maxi(1, n))
+	return _int_range(1, maxi(1, n))
 
 
 func pick(items: Array):
 	if items.is_empty():
 		return null
-	return items[randi_range(0, items.size() - 1)]
+	return items[_int_range(0, items.size() - 1)]
 
 
 ## Pick an index from a weight array. Returns -1 for an empty/zero-sum array.
@@ -101,7 +109,7 @@ func pick_weighted(weights: PackedFloat32Array) -> int:
 	for w in weights:
 		total += maxf(0.0, w)
 	if total <= 0.0:
-		return -1 if weights.is_empty() else randi_range(0, weights.size() - 1)
+		return -1 if weights.is_empty() else _int_range(0, weights.size() - 1)
 	var roll: float = _unit() * total
 	var acc: float = 0.0
 	for i in weights.size():
@@ -128,7 +136,7 @@ func sample_softmax(logits: PackedFloat32Array, temperature: float = 1.0) -> int
 
 func shuffle(items: Array) -> void:
 	for i in range(items.size() - 1, 0, -1):
-		var j: int = randi_range(0, i)
+		var j: int = _int_range(0, i)
 		var tmp = items[i]
 		items[i] = items[j]
 		items[j] = tmp

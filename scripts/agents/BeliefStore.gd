@@ -23,22 +23,26 @@ const THREAT := "threat"          ## subjective danger estimate
 const DEFEATED_BY := "defeated_by"
 const IS_LIAR := "is_liar"
 const ELIMINATED := "eliminated"
+## How much money an agent claims to have. Wealth is worth lying about in both
+## directions: poor-mouthing deflects requests, boasting attracts allies.
+const MONEY := "money"
 ## Facts about the arena itself rather than about an entity. These use the
 ## reserved subject id -1, so agents can trade directions to physical features
 ## the same way they trade rumours about each other - and lie about them.
+const LANDMARK_WELL := "landmark_well"
 const LANDMARK_SPIRE := "landmark_spire"
 const LANDMARK_WATER := "landmark_water"
 
 const ALL_PREDICATES: PackedStringArray = [
 	PARTY_SIZE, PARTY_POWER, TOP_SPECIES, TOP_LEVEL, LAST_POSITION,
-	KIND, THREAT, DEFEATED_BY, IS_LIAR, ELIMINATED,
+	KIND, THREAT, DEFEATED_BY, IS_LIAR, ELIMINATED, MONEY,
 	LANDMARK_SPIRE, LANDMARK_WATER,
 ]
 
 ## Predicates an agent is willing to volunteer in conversation.
 const SHAREABLE: PackedStringArray = [
 	PARTY_SIZE, PARTY_POWER, TOP_SPECIES, TOP_LEVEL, LAST_POSITION, THREAT, IS_LIAR,
-	LANDMARK_SPIRE, LANDMARK_WATER,
+	MONEY, LANDMARK_SPIRE, LANDMARK_WATER,
 ]
 
 var owner_id: int = -1
