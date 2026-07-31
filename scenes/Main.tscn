@@ -1,0 +1,421 @@
+[gd_scene load_steps=12 format=3 uid="uid://bqv8dgpdeath1"]
+
+[ext_resource type="Script" path="res://scripts/sim/Main.gd" id="1_main"]
+[ext_resource type="Script" path="res://scripts/sim/GameDirector.gd" id="2_director"]
+[ext_resource type="Script" path="res://scripts/world/CameraRig.gd" id="3_rig"]
+[ext_resource type="Script" path="res://scripts/ui/HUD.gd" id="4_hud"]
+
+[sub_resource type="ProceduralSkyMaterial" id="SkyMat_1"]
+sky_top_color = Color(0.164706, 0.215686, 0.4, 1)
+sky_horizon_color = Color(0.72549, 0.564706, 0.588235, 1)
+sky_curve = 0.18
+sky_energy_multiplier = 1.15
+ground_bottom_color = Color(0.0784314, 0.0745098, 0.117647, 1)
+ground_horizon_color = Color(0.435294, 0.360784, 0.415686, 1)
+ground_curve = 0.06
+sun_angle_max = 24.0
+sun_curve = 0.12
+
+[sub_resource type="Sky" id="Sky_1"]
+sky_material = SubResource("SkyMat_1")
+
+[sub_resource type="Environment" id="Env_1"]
+background_mode = 2
+sky = SubResource("Sky_1")
+ambient_light_source = 3
+ambient_light_color = Color(0.588235, 0.635294, 0.807843, 1)
+ambient_light_sky_contribution = 0.55
+ambient_light_energy = 1.05
+tonemap_mode = 3
+tonemap_exposure = 1.42
+tonemap_white = 3.0
+ssao_enabled = true
+ssao_radius = 1.6
+ssao_intensity = 3.2
+ssao_power = 1.8
+ssao_detail = 0.8
+ssao_light_affect = 0.25
+ssao_ao_channel_affect = 0.4
+glow_enabled = true
+glow_normalized = true
+glow_intensity = 1.15
+glow_strength = 1.05
+glow_bloom = 0.28
+glow_blend_mode = 1
+glow_hdr_threshold = 0.82
+glow_hdr_scale = 2.4
+fog_enabled = true
+fog_light_color = Color(0.529412, 0.541176, 0.694118, 1)
+fog_light_energy = 0.85
+fog_sun_scatter = 0.28
+fog_density = 0.0018
+fog_aerial_perspective = 0.18
+fog_sky_affect = 0.4
+fog_height = 6.0
+fog_height_density = 0.012
+adjustment_enabled = true
+adjustment_brightness = 1.02
+adjustment_contrast = 1.14
+adjustment_saturation = 1.26
+
+[sub_resource type="CameraAttributesPractical" id="CamAttr_1"]
+dof_blur_far_enabled = true
+dof_blur_far_distance = 48.0
+dof_blur_far_transition = 60.0
+dof_blur_near_enabled = true
+dof_blur_near_distance = 18.0
+dof_blur_near_transition = 30.0
+dof_blur_amount = 0.05
+
+[sub_resource type="StyleBoxFlat" id="Panel_1"]
+content_margin_left = 10.0
+content_margin_top = 8.0
+content_margin_right = 10.0
+content_margin_bottom = 8.0
+bg_color = Color(0.0509804, 0.054902, 0.0862745, 0.898039)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.32549, 0.352941, 0.482353, 0.501961)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
+
+[sub_resource type="StyleBoxFlat" id="Panel_3"]
+content_margin_left = 18.0
+content_margin_top = 16.0
+content_margin_right = 18.0
+content_margin_bottom = 16.0
+bg_color = Color(0.0313726, 0.0352941, 0.0588235, 0.980392)
+border_width_left = 2
+border_width_top = 2
+border_width_right = 2
+border_width_bottom = 2
+border_color = Color(0.752941, 0.639216, 0.313726, 0.784314)
+corner_radius_top_left = 6
+corner_radius_top_right = 6
+corner_radius_bottom_right = 6
+corner_radius_bottom_left = 6
+
+[node name="Main" type="Node3D"]
+script = ExtResource("1_main")
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Env_1")
+
+[node name="KeyLight" type="DirectionalLight3D" parent="."]
+rotation = Vector3(-0.9, -0.7, 0)
+light_color = Color(1, 0.913725, 0.792157, 1)
+light_energy = 2.3
+light_angular_distance = 1.2
+shadow_enabled = true
+shadow_bias = 0.04
+shadow_normal_bias = 1.4
+shadow_blur = 1.2
+directional_shadow_mode = 2
+directional_shadow_split_1 = 0.06
+directional_shadow_split_2 = 0.18
+directional_shadow_split_3 = 0.48
+directional_shadow_max_distance = 220.0
+
+[node name="FillLight" type="DirectionalLight3D" parent="."]
+rotation = Vector3(-0.35, 2.3, 0)
+light_color = Color(0.529412, 0.6, 0.941176, 1)
+light_energy = 0.42
+
+[node name="RimLight" type="DirectionalLight3D" parent="."]
+rotation = Vector3(-0.25, 3.6, 0)
+light_color = Color(0.980392, 0.729412, 0.560784, 1)
+light_energy = 0.3
+
+[node name="CameraRig" type="Node3D" parent="."]
+script = ExtResource("3_rig")
+
+[node name="Camera3D" type="Camera3D" parent="CameraRig"]
+attributes = SubResource("CamAttr_1")
+fov = 42.0
+near = 0.5
+far = 900.0
+
+[node name="Simulation" type="Node3D" parent="."]
+script = ExtResource("2_director")
+
+[node name="HUD" type="CanvasLayer" parent="."]
+script = ExtResource("4_hud")
+
+[node name="Root" type="Control" parent="HUD"]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+mouse_filter = 2
+
+[node name="Top" type="Control" parent="HUD/Root"]
+layout_mode = 1
+anchors_preset = 10
+anchor_right = 1.0
+offset_left = 8.0
+offset_top = 6.0
+offset_right = -8.0
+offset_bottom = 66.0
+mouse_filter = 2
+
+[node name="TopBar" type="PanelContainer" parent="HUD/Root/Top"]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+theme_override_styles/panel = SubResource("Panel_1")
+
+[node name="Cols" type="HBoxContainer" parent="HUD/Root/Top/TopBar"]
+layout_mode = 2
+theme_override_constants/separation = 24
+
+[node name="Left" type="VBoxContainer" parent="HUD/Root/Top/TopBar/Cols"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/separation = 0
+
+[node name="RoundLabel" type="Label" parent="HUD/Root/Top/TopBar/Cols/Left"]
+layout_mode = 2
+theme_override_colors/font_color = Color(1, 0.85098, 0.462745, 1)
+theme_override_font_sizes/font_size = 19
+text = "ROUND - / -"
+
+[node name="PhaseLabel" type="Label" parent="HUD/Root/Top/TopBar/Cols/Left"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.611765, 0.647059, 0.72549, 1)
+theme_override_font_sizes/font_size = 12
+text = "booting"
+
+[node name="Middle" type="VBoxContainer" parent="HUD/Root/Top/TopBar/Cols"]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_stretch_ratio = 1.6
+theme_override_constants/separation = 2
+
+[node name="StatsLabel" type="Label" parent="HUD/Root/Top/TopBar/Cols/Middle"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.807843, 0.839216, 0.898039, 1)
+theme_override_font_sizes/font_size = 13
+text = "trainers - / -"
+
+[node name="TimerBar" type="ProgressBar" parent="HUD/Root/Top/TopBar/Cols/Middle"]
+custom_minimum_size = Vector2(0, 10)
+layout_mode = 2
+show_percentage = false
+
+[node name="Right" type="HBoxContainer" parent="HUD/Root/Top/TopBar/Cols"]
+layout_mode = 2
+alignment = 2
+theme_override_constants/separation = 6
+
+[node name="SpeedLabel" type="Label" parent="HUD/Root/Top/TopBar/Cols/Right"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.643137, 0.803922, 0.941176, 1)
+theme_override_font_sizes/font_size = 15
+text = "x1.00"
+
+[node name="Slower" type="Button" parent="HUD/Root/Top/TopBar/Cols/Right"]
+layout_mode = 2
+tooltip_text = "Halve the simulation speed  ( [ )"
+text = "  <  "
+
+[node name="PauseButton" type="Button" parent="HUD/Root/Top/TopBar/Cols/Right"]
+layout_mode = 2
+tooltip_text = "Pause / resume  ( Space )"
+text = " Pause "
+
+[node name="Faster" type="Button" parent="HUD/Root/Top/TopBar/Cols/Right"]
+layout_mode = 2
+tooltip_text = "Double the simulation speed  ( ] )"
+text = "  >  "
+
+[node name="Body" type="Control" parent="HUD/Root"]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+offset_top = 72.0
+offset_bottom = -268.0
+mouse_filter = 2
+
+[node name="LeftPanel" type="PanelContainer" parent="HUD/Root/Body"]
+layout_mode = 1
+anchors_preset = 9
+anchor_bottom = 1.0
+offset_left = 8.0
+offset_right = 356.0
+theme_override_styles/panel = SubResource("Panel_1")
+
+[node name="LeftBox" type="VBoxContainer" parent="HUD/Root/Body/LeftPanel"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="RosterHeader" type="Label" parent="HUD/Root/Body/LeftPanel/LeftBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(1, 0.85098, 0.462745, 1)
+theme_override_font_sizes/font_size = 14
+text = "ROSTER"
+
+[node name="RosterList" type="ItemList" parent="HUD/Root/Body/LeftPanel/LeftBox"]
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_font_sizes/font_size = 11
+allow_reselect = true
+
+[node name="RightPanel" type="PanelContainer" parent="HUD/Root/Body"]
+layout_mode = 1
+anchors_preset = 11
+anchor_left = 1.0
+anchor_right = 1.0
+anchor_bottom = 1.0
+offset_left = -472.0
+offset_right = -8.0
+theme_override_styles/panel = SubResource("Panel_1")
+
+[node name="RightBox" type="VBoxContainer" parent="HUD/Root/Body/RightPanel"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="InspectorHeader" type="Label" parent="HUD/Root/Body/RightPanel/RightBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(1, 0.85098, 0.462745, 1)
+theme_override_font_sizes/font_size = 14
+text = "INSPECTOR"
+
+[node name="Inspector" type="RichTextLabel" parent="HUD/Root/Body/RightPanel/RightBox"]
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_font_sizes/normal_font_size = 11
+theme_override_font_sizes/bold_font_size = 11
+bbcode_enabled = true
+selection_enabled = true
+
+[node name="Bottom" type="Control" parent="HUD/Root"]
+layout_mode = 1
+anchors_preset = 12
+anchor_top = 1.0
+anchor_right = 1.0
+anchor_bottom = 1.0
+offset_left = 8.0
+offset_top = -262.0
+offset_right = -8.0
+offset_bottom = -8.0
+mouse_filter = 2
+
+[node name="LogPanel" type="PanelContainer" parent="HUD/Root/Bottom"]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+theme_override_styles/panel = SubResource("Panel_1")
+
+[node name="LogBox" type="VBoxContainer" parent="HUD/Root/Bottom/LogPanel"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Controls" type="HBoxContainer" parent="HUD/Root/Bottom/LogPanel/LogBox"]
+layout_mode = 2
+theme_override_constants/separation = 10
+
+[node name="FilterEdit" type="LineEdit" parent="HUD/Root/Bottom/LogPanel/LogBox/Controls"]
+custom_minimum_size = Vector2(230, 0)
+layout_mode = 2
+placeholder_text = "filter the chronicle..."
+clear_button_enabled = true
+
+[node name="CategoryList" type="ItemList" parent="HUD/Root/Bottom/LogPanel/LogBox/Controls"]
+custom_minimum_size = Vector2(560, 78)
+layout_mode = 2
+tooltip_text = "Toggle which categories appear in the feed. Ctrl+click to select several."
+theme_override_font_sizes/font_size = 10
+select_mode = 1
+max_columns = 6
+same_column_width = true
+
+[node name="AutoScroll" type="CheckBox" parent="HUD/Root/Bottom/LogPanel/LogBox/Controls"]
+layout_mode = 2
+button_pressed = true
+text = "follow"
+
+[node name="LogStats" type="Label" parent="HUD/Root/Bottom/LogPanel/LogBox/Controls"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(0.545098, 0.580392, 0.65098, 1)
+theme_override_font_sizes/font_size = 11
+text = "0 events recorded"
+autowrap_mode = 2
+
+[node name="EventLog" type="RichTextLabel" parent="HUD/Root/Bottom/LogPanel/LogBox"]
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_font_sizes/normal_font_size = 11
+bbcode_enabled = true
+scroll_following = true
+selection_enabled = true
+
+[node name="Headline" type="Label" parent="HUD/Root"]
+visible = false
+layout_mode = 1
+anchors_preset = 5
+anchor_left = 0.5
+anchor_right = 0.5
+offset_left = -430.0
+offset_top = 98.0
+offset_right = 430.0
+offset_bottom = 170.0
+mouse_filter = 2
+theme_override_colors/font_color = Color(1, 0.898039, 0.560784, 1)
+theme_override_colors/font_outline_color = Color(0.0784314, 0.0509804, 0.0431373, 1)
+theme_override_constants/outline_size = 10
+theme_override_font_sizes/font_size = 46
+text = "ROUND 1"
+horizontal_alignment = 1
+vertical_alignment = 1
+
+[node name="Help" type="Label" parent="HUD/Root"]
+layout_mode = 1
+anchors_preset = 1
+anchor_left = 1.0
+anchor_right = 1.0
+offset_left = -990.0
+offset_top = 76.0
+offset_right = -488.0
+offset_bottom = 96.0
+mouse_filter = 2
+theme_override_colors/font_color = Color(0.478431, 0.509804, 0.580392, 1)
+theme_override_font_sizes/font_size = 11
+text = "controls"
+horizontal_alignment = 2
+
+[node name="ReportPanel" type="PanelContainer" parent="HUD/Root"]
+visible = false
+layout_mode = 1
+anchors_preset = 8
+anchor_left = 0.5
+anchor_top = 0.5
+anchor_right = 0.5
+anchor_bottom = 0.5
+offset_left = -520.0
+offset_top = -330.0
+offset_right = 520.0
+offset_bottom = 330.0
+theme_override_styles/panel = SubResource("Panel_3")
+
+[node name="ReportBox" type="VBoxContainer" parent="HUD/Root/ReportPanel"]
+layout_mode = 2
+theme_override_constants/separation = 10
+
+[node name="ReportText" type="RichTextLabel" parent="HUD/Root/ReportPanel/ReportBox"]
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_font_sizes/normal_font_size = 12
+theme_override_font_sizes/bold_font_size = 12
+bbcode_enabled = true
+selection_enabled = true
+
+[node name="CloseButton" type="Button" parent="HUD/Root/ReportPanel/ReportBox"]
+layout_mode = 2
+text = "Close  (press R to reopen)"

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="14" fill="#0b0d16"/>
+  <!-- voxel plinth -->
+  <path d="M64 84 L104 64 L104 88 L64 108 Z" fill="#2c2f4a"/>
+  <path d="M64 84 L24 64 L24 88 L64 108 Z" fill="#1b1d31"/>
+  <path d="M64 60 L104 64 L64 84 L24 64 Z" fill="#4a5177"/>
+  <!-- spire -->
+  <path d="M64 18 L74 40 L64 46 L54 40 Z" fill="#7fb2d9"/>
+  <path d="M64 18 L74 40 L64 46 Z" fill="#a9d6f2"/>
+  <!-- billboard trainers -->
+  <rect x="44" y="52" width="8" height="18" fill="#e0574f"/>
+  <rect x="44" y="46" width="8" height="6" fill="#f2c85a"/>
+  <rect x="78" y="54" width="8" height="16" fill="#4d7fd6"/>
+  <rect x="78" y="48" width="8" height="6" fill="#2b2e3f"/>
+  <!-- hp pips -->
+  <rect x="42" y="42" width="12" height="2" fill="#5ed46a"/>
+  <rect x="76" y="44" width="12" height="2" fill="#e0574f"/>
+</svg>
