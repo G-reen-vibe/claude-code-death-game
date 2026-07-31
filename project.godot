@@ -1,5 +1,10 @@
 ; Engine configuration file.
-; Voxel Death Game: Trainer Protocol
+; It's best edited using the editor UI and not directly,
+; since the parameters that go here are not all obvious.
+;
+; Format:
+;   [section] ; section goes between []
+;   param=value ; assign values to parameters
 
 config_version=5
 
@@ -27,24 +32,13 @@ window/stretch/aspect="expand"
 
 [physics]
 
-common/physics_ticks_per_second=60
 3d/default_gravity=0.0
 
 [rendering]
 
-renderer/rendering_method="forward_plus"
-textures/default_filters/texture_mipmap_bias=-0.5
-textures/default_filters/anisotropic_filtering_level=0
-anti_aliasing/quality/msaa_3d=0
-anti_aliasing/quality/screen_space_aa=1
-lights_and_shadows/directional_shadow/size=4096
 lights_and_shadows/directional_shadow/soft_shadow_filter_quality=3
+textures/default_filters/anisotropic_filtering_level=0
+textures/default_filters/texture_mipmap_bias=-0.5
 environment/defaults/default_clear_color=Color(0.0235294, 0.027451, 0.0431373, 1)
+anti_aliasing/quality/screen_space_aa=1
 occlusion_culling/use_occlusion_culling=true
-
-[debug]
-
-gdscript/warnings/unsafe_property_access=0
-gdscript/warnings/unsafe_method_access=0
-gdscript/warnings/unsafe_cast=0
-gdscript/warnings/untyped_declaration=0
