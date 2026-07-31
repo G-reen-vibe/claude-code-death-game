@@ -49,7 +49,7 @@ var heal_between_rounds: bool = true
 ## Fraction of max HP restored at a round boundary (1.0 = full heal).
 var round_end_heal: float = 1.0
 ## Cooldown after any battle before an agent may start another, in seconds.
-var battle_cooldown: float = 6.0
+var battle_cooldown: float = 0.0
 ## Cooldown between two info exchanges with the same partner.
 var share_cooldown: float = 4.0
 

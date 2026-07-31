@@ -158,17 +158,37 @@ func advance(delta: float) -> void:
 
 
 ## Called by the director on the shared decision cadence.
+## Called by the director on the shared decision cadence.
+## Called by the director on the shared decision cadence.
 func decision_tick(neighbours: Array, _round_info: Dictionary, delta: float) -> void:
 	if not alive or in_battle:
 		return
+	
+	# Filter out other wild agents (rampagers) - we only want to attack trainers/players
+	var filtered_neighbours: Array = []
+	for n in neighbours:
+		# Skip if this neighbour is a rampager (wild Pokemon)
+		if n.get("kind") == "rampager" or int(n.get("hp")<1):
+			continue
+		filtered_neighbours.append(n)
+	
+	# If no valid targets after filtering, just wander
+	if filtered_neighbours.is_empty():
+		if _target != null:
+			Chronicle.write(Chronicle.WILD, "lost_target",
+				"%s lost its quarry." % display_name, {"agent": id}, [id])
+		_target = null
+		_target_id = -1
+		return
+	
 	var best: Dictionary = {}
 	var best_dist: float = 1e9
-	for n in neighbours:
+	for n in filtered_neighbours:
 		var d: float = float(n["distance"])
 		if d < best_dist:
 			best_dist = d
 			best = n
-
+	
 	if best.is_empty():
 		if _target != null:
 			Chronicle.write(Chronicle.WILD, "lost_target",
@@ -190,7 +210,6 @@ func decision_tick(neighbours: Array, _round_info: Dictionary, delta: float) -> 
 	if best_dist <= Cfg.interact_range and battle_cooldown <= 0.0:
 		if director != null and director.has_method("request_battle"):
 			director.request_battle(self, best["entity"])
-
 
 func begin_battle() -> void:
 	in_battle = true
